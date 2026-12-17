@@ -32,26 +32,26 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
     // HMI SOS digital audio API (d6c89..d8a4b) and card detection (d9cf9..), on the
     // native mixer. The MIDI side stays unused (music card 0 in SETUP.CFG; music is CD).
     crate::sos_digi::install(m)?;
-    crate::widescreen::install(m)?;
-    crate::depth::install(m)?;
-    crate::subpixel::install(m)?;
+    { let r = crate::widescreen::install(m); m.soft("widescreen::install", r)?; }
+    { let r = crate::depth::install(m); m.soft("depth::install", r)?; }
+    { let r = crate::subpixel::install(m); m.soft("subpixel::install", r)?; }
     // SR_TRANSFORMS_CHECK (diagnostics): float transforms against the engine's
-    crate::native::transforms::install(m)?;
-    crate::lod::install(m)?;
-    crate::conditions::install(m)?;
+    { let r = crate::native::transforms::install(m); m.soft("native::transforms::install", r)?; }
+    { let r = crate::lod::install(m); m.soft("lod::install", r)?; }
+    { let r = crate::conditions::install(m); m.soft("conditions::install", r)?; }
     crate::camera::install(m);
-    crate::visibility::install(m)?;
-    crate::ui2d::install(m)?;
+    { let r = crate::visibility::install(m); m.soft("visibility::install", r)?; }
+    { let r = crate::ui2d::install(m); m.soft("ui2d::install", r)?; }
     // SR_DUMP_WORLD only (diagnostics)
-    crate::native::world::install(m)?;
+    { let r = crate::native::world::install(m); m.soft("native::world::install", r)?; }
     // diagnostics (SR_POLY_CHECK), nothing installed otherwise
-    crate::native::polygons::install(m)?;
+    { let r = crate::native::polygons::install(m); m.soft("native::polygons::install", r)?; }
     let dd = std::env::var("SR_DRAW_DISTANCE").ok().and_then(|v| v.parse().ok()).unwrap_or(m.options.draw_distance);
-    crate::widescreen::install_draw_distance(m, dd)?;
+    { let r = crate::widescreen::install_draw_distance(m, dd); m.soft("widescreen::install_draw_distance", r)?; }
     let unlock = m.options.unlock_all;
-    crate::unlock::install(m, unlock)?;
+    { let r = crate::unlock::install(m, unlock); m.soft("unlock::install", r)?; }
     // the visibility editor's game window (`--vis-editor` only; nothing installed otherwise)
-    crate::toolmode::install(m)?;
+    { let r = crate::toolmode::install(m); m.soft("toolmode::install", r)?; }
     // interpolated frames: the main camera of each frame is taken when the HUD starts
     crate::interp::set_enabled(m.options.interpolate);
     crate::interp::set_fps_cap(m.options.fps_cap);

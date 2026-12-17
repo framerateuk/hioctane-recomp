@@ -530,10 +530,10 @@ fn handle(m: &mut Machine, ctx: &mut CONTEXT, rec: &EXCEPTION_RECORD) -> Result<
     // Segment register loads.
     if let Some(seg) = segment_load_target(&ins) {
         // WoW64 can report a data address for a selector exception. When
-        // the FS/GS source is a word wholly inside the loaded program, it
-        // was the selector load, not the memory read, that needs emulation.
-        let image_selector = matches!(seg, Seg::Fs | Seg::Gs)
-            && ins.mnemonic() == Mnemonic::Mov && ins.op1_kind() == OpKind::Memory
+        // the source is a word wholly inside the loaded program, it was the
+        // selector load, not the memory read, that needs emulation. (Any
+        // segment register: GE-Proton 11 reports it for `mov es, [mem]` too.)
+        let image_selector = ins.mnemonic() == Mnemonic::Mov && ins.op1_kind() == OpKind::Memory
             && operand_address(m, ctx, &ins, 1).is_some_and(|src|
                 m.img.contains(src) && src.checked_add(1).is_some_and(|last| m.img.contains(last)));
         if fault_addr.is_none_or(|a| a == u32::MAX) || image_selector {

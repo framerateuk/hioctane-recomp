@@ -110,6 +110,17 @@ impl Machine {
         }
     }
 
+    /// A module of Rally's profile that does not fit the program (`lenient`): a warning, not the end.
+    pub fn soft(&self, what: &str, r: Result<(), String>) -> Result<(), String> {
+        match r {
+            Err(e) if self.lenient => {
+                crate::warn!("skipped {what}: {e}");
+                Ok(())
+            }
+            r => r,
+        }
+    }
+
     /// Replace the code at `link_addr` (a link-time address) with a call to `handler`.
     /// `expect` must match the original bytes there; at least 5 bytes are overwritten.
     pub fn install_hook(&mut self, name: &'static str, link_addr: u32, expect: &[u8], handler: Handler) -> Result<(), String> {

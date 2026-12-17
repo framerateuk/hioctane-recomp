@@ -216,6 +216,50 @@ fn configure_controls(path: &Path, defaults: &[u8], controller: bool) -> Result<
     Ok(keys)
 }
 
+/// The system allocator, noting a failed request (size, alignment, backtrace) in `alloc_fail.txt` before
+/// Rust's out-of-memory abort, which in the Windows build prints nowhere.
+struct NotingAlloc;
+
+unsafe impl std::alloc::GlobalAlloc for NotingAlloc {
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { std::alloc::System.alloc(l) };
+        if p.is_null() {
+            note_alloc_failure(l.size(), l.align());
+        }
+        p
+    }
+    unsafe fn alloc_zeroed(&self, l: std::alloc::Layout) -> *mut u8 {
+        let p = unsafe { std::alloc::System.alloc_zeroed(l) };
+        if p.is_null() {
+            note_alloc_failure(l.size(), l.align());
+        }
+        p
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, l: std::alloc::Layout, new_size: usize) -> *mut u8 {
+        let p = unsafe { std::alloc::System.realloc(ptr, l, new_size) };
+        if p.is_null() {
+            note_alloc_failure(new_size, l.align());
+        }
+        p
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, l: std::alloc::Layout) {
+        unsafe { std::alloc::System.dealloc(ptr, l) }
+    }
+}
+
+#[global_allocator]
+static ALLOC: NotingAlloc = NotingAlloc;
+
+fn note_alloc_failure(size: usize, align: usize) {
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if BUSY.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let bt = std::backtrace::Backtrace::force_capture();
+    let _ = std::fs::write("alloc_fail.txt", format!("allocation of {size} bytes (align {align}) failed\n{bt}\n"));
+    BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
 fn main() -> ExitCode {
     if let Some(code) = launcher::run_as_launcher() {
         return code;
@@ -230,6 +274,11 @@ fn main() -> ExitCode {
     };
     let logs = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("logs"))).unwrap_or_else(|| "logs".into());
     log::init(&logs.join("runtime.log"), args.level);
+    // a panic aborts the process (no console in the Windows build): its message goes to the log first
+    std::panic::set_hook(Box::new(|info| {
+        log::write(Level::Error, format_args!("panic: {info}"));
+        log::flush();
+    }));
     let settings_path = args.data.join("settings.ini");
     let (mut settings, warnings) = Settings::load(&settings_path);
     for w in warnings {
