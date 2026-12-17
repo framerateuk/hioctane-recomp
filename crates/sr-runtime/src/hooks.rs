@@ -99,6 +99,17 @@ pub struct Hooks {
 }
 
 impl Machine {
+    /// A hook or patch whose original bytes are not there: an error, or with `lenient` (a program
+    /// of the same engine run through Rally's profile, `LoadedImage::xlat`) a warning, and skipped.
+    pub fn refuse(&self, why: String) -> Result<(), String> {
+        if self.lenient {
+            crate::warn!("skipped: {why}");
+            Ok(())
+        } else {
+            Err(why)
+        }
+    }
+
     /// Replace the code at `link_addr` (a link-time address) with a call to `handler`.
     /// `expect` must match the original bytes there; at least 5 bytes are overwritten.
     pub fn install_hook(&mut self, name: &'static str, link_addr: u32, expect: &[u8], handler: Handler) -> Result<(), String> {
@@ -117,7 +128,7 @@ impl Machine {
         let addr = self.img.link(link_addr);
         let actual = unsafe { mem::slice(addr, expect.len() as u32) };
         if actual != expect {
-            return Err(format!(
+            return self.refuse(format!(
                 "hook {name} at {link_addr:#x}: original bytes differ (expected {}, found {})",
                 hex(expect),
                 hex(actual)
@@ -149,7 +160,7 @@ impl Machine {
         let addr = self.img.link(link_addr);
         let actual = unsafe { mem::slice(addr, expect.len() as u32) };
         if actual != expect {
-            return Err(format!("{what} at {link_addr:#x}: original bytes differ ({})", hex(actual)));
+            return self.refuse(format!("{what} at {link_addr:#x}: original bytes differ ({})", hex(actual)));
         }
         unsafe { mem::slice_mut(addr, new.len() as u32).copy_from_slice(new) };
         Ok(())
@@ -164,7 +175,7 @@ impl Machine {
         while len < 5 {
             let ins = dec.decode();
             if ins.is_invalid() || ins.flow_control() != FlowControl::Next {
-                return Err(format!("observer {name} at {link_addr:#x}: prologue has a branch"));
+                return self.refuse(format!("observer {name} at {link_addr:#x}: prologue has a branch"));
             }
             len += ins.len();
         }

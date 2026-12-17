@@ -84,6 +84,15 @@ impl Vfs {
         Self::make(None, None, Some(game_dir), c_root)
     }
 
+    /// `C:\SR` over the installed game in `game_dir`, and the CD as `D:`.
+    pub fn from_folder_and_disc(game_dir: PathBuf, disc: &'static Disc, c_root: PathBuf) -> Result<Vfs, String> {
+        if !game_dir.is_dir() {
+            return Err(format!("{} is not a folder", game_dir.display()));
+        }
+        let iso = disc.filesystem().map_err(|e| e.to_string())?;
+        Self::make(Some(iso), Some(disc), Some(game_dir), c_root)
+    }
+
     fn make(iso: Option<IsoFs<'static>>, disc: Option<&'static Disc>, game_dir: Option<PathBuf>, c_root: PathBuf) -> Result<Vfs, String> {
         fs::create_dir_all(c_root.join("SR")).map_err(|e| format!("cannot create {}: {e}", c_root.display()))?;
         let mut cwd: [String; 26] = Default::default();

@@ -310,7 +310,7 @@ impl Machine {
         let addr = self.img.link(link_addr);
         let actual = unsafe { mem::slice(addr, expect.len() as u32) };
         if actual != expect && actual != self.img.relocate_expected(link_addr, expect).as_slice() {
-            return Err(format!("segment site {link_addr:#x}: original bytes differ ({})", crate::hooks::hex(actual)));
+            return self.refuse(format!("segment site {link_addr:#x}: original bytes differ ({})", crate::hooks::hex(actual)));
         }
         let mut orig = [0u8; 16];
         orig.copy_from_slice(unsafe { mem::slice(addr, 16) });

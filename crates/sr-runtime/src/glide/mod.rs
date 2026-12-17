@@ -1032,7 +1032,9 @@ pub fn bind_imports(m: &mut Machine, thunks_link: u32, names_link: u32, count: u
     }
     for i in 0..count {
         let at = thunks_link + i * 5;
-        let rel = resolver_link.wrapping_sub(at + 5).to_le_bytes();
+        // the call's distance between the loaded places (the same as between the link addresses for
+        // Rally's program; through `LoadedImage::xlat` the stubs and the resolver move apart)
+        let rel = m.img.link(resolver_link).wrapping_sub(m.img.link(at) + 5).to_le_bytes();
         let expect = [0xe8, rel[0], rel[1], rel[2], rel[3]];
         m.install_hook_arg("glide import", at, &expect, call, i)?;
     }

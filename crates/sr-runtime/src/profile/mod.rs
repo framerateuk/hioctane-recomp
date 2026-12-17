@@ -4,6 +4,7 @@
 //! replace hardware-facing library code. Every hook re-checks the original bytes at its
 //! address before patching, so a wrong profile can never patch the wrong code.
 
+mod s2_3dfx;
 mod strt3fx;
 
 use crate::Machine;
@@ -28,6 +29,12 @@ pub static PROFILES: &[Profile] = &[
         name: "Screamer Rally, DOS release without the CD, 3dfx Glide build (STRT3FX.EXE)",
         sha256: "f7ae60e0325995826c60c7e4df2a181a748378ec49ed45ddb5a3749a2256eccb",
         install: strt3fx::install,
+    },
+    Profile {
+        // Screamer 2's 3dfx patch that loads GLIDE2X.OVL (1,055,262 bytes), installed in the game's folder
+        name: "Screamer 2, 3dfx Glide patch (S2_3DFX.EXE)",
+        sha256: "e6c24c84650938f2baee5f4b571baa45bb09a93ba12dd24e3e1d2cefd9b6f3ec",
+        install: s2_3dfx::install,
     },
 ];
 

@@ -133,6 +133,8 @@ pub struct Machine {
     pub audio: Option<sr_audio::Audio>,
     pub segjit: segjit::SegJit,
     pub glide: Option<glide::Glide>,
+    /// Hooks and patches whose bytes differ are skipped with a warning (`Machine::refuse`).
+    pub lenient: bool,
     /// Rendering backend handed to the Glide layer when its imports are bound.
     pub pending_backend: Option<Box<dyn glide::Backend>>,
     /// Virtual interrupt flag (guest `cli` / `sti`).
@@ -466,6 +468,9 @@ pub struct Config {
     /// The user's game: the CD image (`.mds`, `.cue`, `.iso`), or a folder with the game
     /// installed (the DOS release that runs without its CD: no CD music).
     pub disc: PathBuf,
+    /// With a game folder in `disc`: the CD image that is drive D: as well (Screamer 2, whose
+    /// installed game wants its CD for the music). `None`: no D:.
+    pub cd: Option<PathBuf>,
     /// Host folder used as the game's drive C:.
     pub c_root: PathBuf,
     /// Executable on the CD to run (in a game folder: its file name, in the folder).
@@ -508,7 +513,13 @@ pub fn boot(mut cfg: Config) -> Result<u32, String> {
         let name = cfg.exe.rsplit(['\\', '/']).next().unwrap_or(&cfg.exe).to_string();
         let exe = std::fs::read(cfg.disc.join(&name)).map_err(|e| format!("{}: {e}", cfg.disc.join(&name).display()))?;
         cfg.exe = name;
-        (None, Vfs::from_folder(cfg.disc.clone(), cfg.c_root.clone())?, exe)
+        match &cfg.cd {
+            Some(cd) => {
+                let disc: &'static Disc = Box::leak(Box::new(Disc::open(cd).map_err(|e| format!("{}: {e}", cd.display()))?));
+                (Some(disc), Vfs::from_folder_and_disc(cfg.disc.clone(), disc, cfg.c_root.clone())?, exe)
+            }
+            None => (None, Vfs::from_folder(cfg.disc.clone(), cfg.c_root.clone())?, exe),
+        }
     } else {
         let disc: &'static Disc = Box::leak(Box::new(Disc::open(&cfg.disc).map_err(|e| format!("{}: {e}", cfg.disc.display()))?));
         let vfs = Vfs::new(disc, cfg.c_root.clone())?;
@@ -570,6 +581,7 @@ pub fn boot(mut cfg: Config) -> Result<u32, String> {
         widescreen: widescreen::Widescreen::default(),
         segjit: segjit::SegJit::default(),
         glide: None,
+        lenient: false,
         pending_backend: cfg.backend.take(),
         vif: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
         sched: None,

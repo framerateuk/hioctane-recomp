@@ -53,6 +53,9 @@ pub fn session_native_renderer(native: bool) -> bool {
 
 struct Args {
     disc: Option<PathBuf>,
+    /// `--folder`: an installed game of the same engine run directly (Screamer 2), no first-run check;
+    /// `--disc` is then its CD, drive D:.
+    folder: Option<PathBuf>,
     data: PathBuf,
     exe: String,
     level: Level,
@@ -71,11 +74,12 @@ struct Args {
 fn parse_args() -> Result<Args, String> {
     let mut it = std::env::args().skip(1);
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
-    let mut a = Args { disc: None, data: exe_dir.join("data"), exe: "START0\\STRT3FX.EXE".into(), level: Level::Info, seconds: None, dump: None, filter: None, keys: None, pad: None, input: None, fullscreen: false, aspect: None, vis_editor: false };
+    let mut a = Args { disc: None, folder: None, data: exe_dir.join("data"), exe: "START0\\STRT3FX.EXE".into(), level: Level::Info, seconds: None, dump: None, filter: None, keys: None, pad: None, input: None, fullscreen: false, aspect: None, vis_editor: false };
     while let Some(k) = it.next() {
         let mut val = || it.next().ok_or_else(|| format!("{k} needs a value"));
         match k.as_str() {
             "--disc" => a.disc = Some(val()?.into()),
+            "--folder" => a.folder = Some(val()?.into()),
             "--data" => a.data = val()?.into(),
             "--exe" => a.exe = val()?,
             "--dump-frames" => {
@@ -236,13 +240,18 @@ fn main() -> ExitCode {
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
     let search = vec![exe_dir.clone(), std::env::current_dir().unwrap_or_default(), args.data.clone()];
     let read = settings.to_ini();
-    let Some(found) = firstrun::choose(&mut settings, args.disc.as_deref(), &mut firstrun::Windows::new(search)) else {
-        log::write(Level::Info, format_args!("no game: nothing to run"));
-        log::flush();
-        return ExitCode::FAILURE;
+    let (disc, cd) = if let Some(folder) = args.folder.clone() {
+        log::write(Level::Info, format_args!("game folder: {} (CD: {})", folder.display(), args.disc.as_ref().map_or("none".into(), |d| d.display().to_string())));
+        (folder, args.disc.clone())
+    } else {
+        let Some(found) = firstrun::choose(&mut settings, args.disc.as_deref(), &mut firstrun::Windows::new(search)) else {
+            log::write(Level::Info, format_args!("no game: nothing to run"));
+            log::flush();
+            return ExitCode::FAILURE;
+        };
+        log::write(Level::Info, format_args!("game: {} ({})", found.description, found.path.display()));
+        (found.path, None)
     };
-    let disc = found.path;
-    log::write(Level::Info, format_args!("game: {} ({})", found.description, disc.display()));
     // a settings file from an older version lacks the newer options: write it again (with
     // the values just read) so that they appear in it
     let existing = std::fs::read_to_string(&settings_path).unwrap_or_default();
@@ -280,6 +289,43 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    // SR_HEADLESS=1 (diagnostics): no window, no Direct3D, no sound -- the game runs on the null Glide
+    // backend for --seconds, with scripted keys (--keys); for testing under Wine where no window may be opened
+    if std::env::var_os("SR_HEADLESS").is_some() {
+        if std::env::var_os("SR_DETERMINISTIC").is_some() {
+            sr_runtime::time::set_deterministic(true);
+        }
+        if let Some(script) = &args.keys {
+            if let Err(e) = keyscript::spawn(script, sr_runtime::events::push_scancode) {
+                log::write(Level::Error, format_args!("--keys: {e}"));
+                return ExitCode::from(2);
+            }
+        }
+        log::write(Level::Info, format_args!("headless: null renderer, no sound"));
+        let cfg = sr_runtime::Config {
+            disc,
+            cd,
+            c_root,
+            exe: args.exe,
+            env: Vec::new(),
+            run_for: args.seconds.map(std::time::Duration::from_secs_f64),
+            backend: None,
+            audio: None,
+            options: sr_runtime::GameOptions {
+                draw_distance: sr_runtime::widescreen::MAX_DRAW_DISTANCE,
+                unlock_all: settings.unlock_all,
+                interpolate: false,
+                fps_cap: settings.fps_cap,
+            },
+        };
+        let result = sr_runtime::boot(cfg);
+        match &result {
+            Ok(code) => log::write(Level::Info, format_args!("game exited with status {code}")),
+            Err(e) => log::write(Level::Error, format_args!("{e}")),
+        }
+        log::flush();
+        return if result.is_ok() { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    }
     let audio = sr_audio::Audio::start();
     audio.set_volumes(sr_audio::Volumes { master: settings.master_volume, music: settings.music_volume, sfx: settings.sfx_volume });
     audio.set_original_mixing(settings.original_mixing);
@@ -545,6 +591,7 @@ fn main() -> ExitCode {
     }
     let cfg = sr_runtime::Config {
         disc,
+        cd,
         c_root,
         exe: args.exe,
         env: Vec::new(),
