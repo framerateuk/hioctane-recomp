@@ -135,6 +135,9 @@ pub struct Machine {
     pub glide: Option<glide::Glide>,
     /// Hooks and patches whose bytes differ are skipped with a warning (`Machine::refuse`).
     pub lenient: bool,
+    /// Only the core (DOS start-up, HMI timers and sound, pacing, 2D pictures, joystick): no module that reads
+    /// Rally's own data (native renderer, interpolation, detail levels, visibility, camera, conditions). Screamer 2.
+    pub core_only: bool,
     /// Rendering backend handed to the Glide layer when its imports are bound.
     pub pending_backend: Option<Box<dyn glide::Backend>>,
     /// Virtual interrupt flag (guest `cli` / `sti`).
@@ -582,6 +585,7 @@ pub fn boot(mut cfg: Config) -> Result<u32, String> {
         segjit: segjit::SegJit::default(),
         glide: None,
         lenient: false,
+        core_only: false,
         pending_backend: cfg.backend.take(),
         vif: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
         sched: None,

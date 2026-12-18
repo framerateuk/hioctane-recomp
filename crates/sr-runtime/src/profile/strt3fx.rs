@@ -33,49 +33,13 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
     // native mixer. The MIDI side stays unused (music card 0 in SETUP.CFG; music is CD).
     crate::sos_digi::install(m)?;
     { let r = crate::widescreen::install(m); m.soft("widescreen::install", r)?; }
-    { let r = crate::depth::install(m); m.soft("depth::install", r)?; }
-    { let r = crate::subpixel::install(m); m.soft("subpixel::install", r)?; }
-    // SR_TRANSFORMS_CHECK (diagnostics): float transforms against the engine's
-    { let r = crate::native::transforms::install(m); m.soft("native::transforms::install", r)?; }
-    { let r = crate::lod::install(m); m.soft("lod::install", r)?; }
-    { let r = crate::conditions::install(m); m.soft("conditions::install", r)?; }
-    crate::camera::install(m);
-    { let r = crate::visibility::install(m); m.soft("visibility::install", r)?; }
     { let r = crate::ui2d::install(m); m.soft("ui2d::install", r)?; }
-    // SR_DUMP_WORLD only (diagnostics)
-    { let r = crate::native::world::install(m); m.soft("native::world::install", r)?; }
-    // diagnostics (SR_POLY_CHECK), nothing installed otherwise
-    { let r = crate::native::polygons::install(m); m.soft("native::polygons::install", r)?; }
-    let dd = std::env::var("SR_DRAW_DISTANCE").ok().and_then(|v| v.parse().ok()).unwrap_or(m.options.draw_distance);
-    { let r = crate::widescreen::install_draw_distance(m, dd); m.soft("widescreen::install_draw_distance", r)?; }
-    let unlock = m.options.unlock_all;
-    { let r = crate::unlock::install(m, unlock); m.soft("unlock::install", r)?; }
-    // the visibility editor's game window (`--vis-editor` only; nothing installed otherwise)
-    { let r = crate::toolmode::install(m); m.soft("toolmode::install", r)?; }
-    // interpolated frames: the main camera of each frame is taken when the HUD starts
-    crate::interp::set_enabled(m.options.interpolate);
-    crate::interp::set_fps_cap(m.options.fps_cap);
-    m.install_observer("hud (interpolation)", crate::interp::HUD_ENTRY, hud_entry)?;
-    // the game's end-of-frame drawing follows the rear-view mirror: where it ends in the
-    // recording (extra frames draw the mirror again)
-    m.install_observer("frame end (interpolation)", crate::interp::FRAME_END, |m, _f, tramp| {
-        if let Some(g) = m.glide.as_mut() {
-            g.mirror_end();
-        }
-        crate::hooks::HookResult::Resume(tramp)
-    })?;
-    // end of the race timer's tick wait (4f78e: call 504dc): the game starts its frame
-    m.install_observer("frame start (interpolation)", 0x4f793, |m, _f, tramp| {
-        m.interp.work_start = Some(std::time::Instant::now());
-        crate::autopilot::tick(m);
-        crate::toolmode::race_frame(m);
-        crate::conditions::race_frame(m);
-        crate::interp::log_objects(m);
-        crate::native::race_frame(m);
-        crate::rumble::race_step(m);
-        crate::hooks::HookResult::Resume(tramp)
-    })?;
-    crate::native::install(m);
+    if m.core_only {
+        crate::interp::set_enabled(false);
+        crate::info!("core only: Rally's renderer, interpolation, detail, visibility, camera and condition modules left out");
+    } else {
+        rally_extras(m)?;
+    }
 
     // Frame pacing. Both frame timers (4f6de menus, 4f780 race) wait for one 100 Hz tick,
     // then use the elapsed time as the simulation step but never less than 0.02 s: above
@@ -90,7 +54,9 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
     m.install_observer("menu frame timer (pacing)", crate::pacing::MENU_TIMER, |m, _f, tramp| {
         crate::pacing::enter_timer(false);
         // menus: the native renderer draws race views only
-        crate::native::frame::menu_frame(m);
+        if !m.core_only {
+            crate::native::frame::menu_frame(m);
+        }
         crate::hooks::HookResult::Resume(tramp)
     })?;
     m.install_observer("race frame timer (pacing)", crate::pacing::RACE_TIMER, |_m, _f, tramp| {
@@ -389,4 +355,52 @@ fn tick_wait(m: &mut Machine, _f: &mut crate::cpu::HookFrame, tramp: u32) -> cra
         }
     }
     crate::hooks::HookResult::Resume(tramp)
+}
+
+/// Rally's own extras: they read the game's data layouts (tracks, objects, cameras), which Screamer 2's differ from.
+fn rally_extras(m: &mut Machine) -> Result<(), String> {
+    { let r = crate::depth::install(m); m.soft("depth::install", r)?; }
+    { let r = crate::subpixel::install(m); m.soft("subpixel::install", r)?; }
+    // SR_TRANSFORMS_CHECK (diagnostics): float transforms against the engine's
+    { let r = crate::native::transforms::install(m); m.soft("native::transforms::install", r)?; }
+    { let r = crate::lod::install(m); m.soft("lod::install", r)?; }
+    { let r = crate::conditions::install(m); m.soft("conditions::install", r)?; }
+    crate::camera::install(m);
+    { let r = crate::visibility::install(m); m.soft("visibility::install", r)?; }
+    // SR_DUMP_WORLD only (diagnostics)
+    { let r = crate::native::world::install(m); m.soft("native::world::install", r)?; }
+    // diagnostics (SR_POLY_CHECK), nothing installed otherwise
+    { let r = crate::native::polygons::install(m); m.soft("native::polygons::install", r)?; }
+    let dd = std::env::var("SR_DRAW_DISTANCE").ok().and_then(|v| v.parse().ok()).unwrap_or(m.options.draw_distance);
+    { let r = crate::widescreen::install_draw_distance(m, dd); m.soft("widescreen::install_draw_distance", r)?; }
+    let unlock = m.options.unlock_all;
+    { let r = crate::unlock::install(m, unlock); m.soft("unlock::install", r)?; }
+    // the visibility editor's game window (`--vis-editor` only; nothing installed otherwise)
+    { let r = crate::toolmode::install(m); m.soft("toolmode::install", r)?; }
+    // interpolated frames: the main camera of each frame is taken when the HUD starts
+    crate::interp::set_enabled(m.options.interpolate);
+    crate::interp::set_fps_cap(m.options.fps_cap);
+    m.install_observer("hud (interpolation)", crate::interp::HUD_ENTRY, hud_entry)?;
+    // the game's end-of-frame drawing follows the rear-view mirror: where it ends in the
+    // recording (extra frames draw the mirror again)
+    m.install_observer("frame end (interpolation)", crate::interp::FRAME_END, |m, _f, tramp| {
+        if let Some(g) = m.glide.as_mut() {
+            g.mirror_end();
+        }
+        crate::hooks::HookResult::Resume(tramp)
+    })?;
+    // end of the race timer's tick wait (4f78e: call 504dc): the game starts its frame
+    m.install_observer("frame start (interpolation)", 0x4f793, |m, _f, tramp| {
+        m.interp.work_start = Some(std::time::Instant::now());
+        crate::autopilot::tick(m);
+        crate::toolmode::race_frame(m);
+        crate::conditions::race_frame(m);
+        crate::interp::log_objects(m);
+        crate::native::race_frame(m);
+        crate::rumble::race_step(m);
+        crate::hooks::HookResult::Resume(tramp)
+    })?;
+    crate::native::install(m);
+
+    Ok(())
 }

@@ -12,6 +12,8 @@ mod map;
 pub fn install(m: &mut Machine) -> Result<(), String> {
     m.img.xlat = Some(map::S2_3DFX_MAP);
     m.lenient = true;
+    // the game draws through its own Glide calls: Rally's renderer and data readers stay out
+    m.core_only = true;
     crate::info!("Screamer 2: Rally's profile through an address map of {} ranges", map::S2_3DFX_MAP.len());
     super::strt3fx::install(m)
 }
