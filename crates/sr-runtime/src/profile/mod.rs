@@ -6,6 +6,7 @@
 
 mod s2_3dfx;
 mod s2_soft;
+mod screamer;
 mod strt3fx;
 
 use crate::Machine;
@@ -58,6 +59,17 @@ pub static PROFILES: &[Profile] = &[
         name: "Screamer 2 GOG, software, high resolution (STARTH.EXE)",
         sha256: "91a49f26c7b5a26bc84552126ed337dfa733b81c61ec4ad4195d205809a2f400",
         install: s2_soft::install_gog_starth,
+    },
+    Profile {
+        // Screamer (1995), installed from its CD (games/windows/Screamer Recomp); software only, no 3dfx version
+        name: "Screamer, software, low resolution (STARTL.EXE)",
+        sha256: "ad20fa3919ecf86da5931e2e0e495d4043f6be8c44e57299114528d87ee27ec7",
+        install: screamer::install_startl,
+    },
+    Profile {
+        name: "Screamer, software, high resolution (STARTH.EXE)",
+        sha256: "1246afc95463f96598d5fee764fc99c847b6d3e0bf8ca2268bd362c664bb28a3",
+        install: screamer::install_starth,
     },
 ];
 

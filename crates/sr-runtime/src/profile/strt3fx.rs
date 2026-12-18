@@ -12,12 +12,7 @@ use crate::mem::{self, FLAT_DS};
 pub fn install_library(m: &mut Machine) -> Result<(), String> {
     // Watcom cstart, DOS/4GW branch: extender detection, PSP / environment / command line.
     //   bf2c8: mov dx,78h / mov ax,0FF00h / int 21h ...   up to bf3b3
-    m.install_hook(
-        "cstart: DOS/4GW environment setup",
-        0xbf2c8,
-        &[0x66, 0xba, 0x78, 0x00, 0x66, 0xb8, 0x00, 0xff, 0xcd, 0x21],
-        cstart_dos4g,
-    )?;
+    m.install_hook_arg("cstart: DOS/4GW environment setup", 0xbf2c8, CSTART_BYTES, cstart_dos4g, 0)?;
 
     // HMI SOS timer service (c0f81..c15a3).
     use crate::hmi;
@@ -41,14 +36,7 @@ pub fn install_library(m: &mut Machine) -> Result<(), String> {
         m.install_hook("joystick axis", 0x50482, &[0x51, 0x57, 0x53, 0x52, 0x8b, 0xda], joystick::read_axis)?;
     }
 
-    // diagnostics: SR_OBSERVE="link,link,..." logs registers and stack at those addresses
-    if let Ok(list) = std::env::var("SR_OBSERVE") {
-        for a in list.split(',').filter_map(|a| u32::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()) {
-            if let Err(e) = m.install_observer("observer", a, crate::observe_generic) {
-                crate::warn!("{e}");
-            }
-        }
-    }
+    install_observers(m);
     if std::env::var_os("SR_OBSERVE_HMI").is_some() {
         for &a in hmi::ENTRY_POINTS {
             if let Err(e) = m.install_observer("hmi observer", a, hmi::observe) {
@@ -57,6 +45,17 @@ pub fn install_library(m: &mut Machine) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Diagnostics: `SR_OBSERVE="link,link,..."` logs registers and stack at those addresses.
+pub(crate) fn install_observers(m: &mut Machine) {
+    if let Ok(list) = std::env::var("SR_OBSERVE") {
+        for a in list.split(',').filter_map(|a| u32::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()) {
+            if let Err(e) = m.install_observer("observer", a, crate::observe_generic) {
+                crate::warn!("{e}");
+            }
+        }
+    }
 }
 
 pub fn install(m: &mut Machine) -> Result<(), String> {
@@ -205,17 +204,41 @@ const SEGMENT_SITES: &[(u32, &[u8])] = &[
 /// * `_psp` (1239e4) = PSP selector
 /// * command tail copied to `_end` (rounded to 16), then the program name
 /// * on resume: ESI = program name, EDI = end of copied data, EBP = "NO87" present
-fn cstart_dos4g(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
+/// The Watcom start-up's data, by program (link addresses): the extender flags (two bytes), the
+/// selector operand patched in its code, the environment's far pointer (offset, selector), the PSP
+/// selector, the end of the image (the command line goes there) and where the start-up goes on.
+pub(crate) struct Cstart {
+    pub flags: u32,
+    pub code_sel: u32,
+    pub env: u32,
+    pub psp: u32,
+    pub end: u32,
+    pub resume: u32,
+}
+
+/// `install_hook_arg`'s argument for each: 0 Rally (and Screamer 2 through its address map),
+/// 1 Screamer's STARTL, 2 Screamer's STARTH (the same code, found by its bytes).
+pub(crate) const CSTART: [Cstart; 3] = [
+    Cstart { flags: 0x123a06, code_sel: 0xbf469, env: 0x123a09, psp: 0x1239e4, end: 0x178710, resume: 0xbf3b3 },
+    Cstart { flags: 0x1042aa, code_sel: 0x3018d, env: 0x1042ad, psp: 0x104288, end: 0x127eb4, resume: 0x300d7 },
+    Cstart { flags: 0x1042ae, code_sel: 0x303cd, env: 0x1042b1, psp: 0x10428c, end: 0x127eb8, resume: 0x30317 },
+];
+
+/// The start-up code's first bytes: `mov dx, 78h / mov ax, 0FF00h / int 21h`.
+pub(crate) const CSTART_BYTES: &[u8] = &[0x66, 0xba, 0x78, 0x00, 0x66, 0xb8, 0x00, 0xff, 0xcd, 0x21];
+
+pub(crate) fn cstart_dos4g(m: &mut Machine, f: &mut HookFrame, which: u32) -> HookResult {
+    let c = &CSTART[which as usize];
     let l = |a: u32| m.img.link(a);
     unsafe {
-        mem::wr8(l(0x123a06), 1);
-        mem::wr8(l(0x123a07), 0);
-        mem::wr16(l(0xbf469), FLAT_DS);
-        mem::wr32(l(0x123a09), m.env_linear);
-        mem::wr16(l(0x123a0d), FLAT_DS);
-        mem::wr16(l(0x1239e4), m.dos.psp_sel);
+        mem::wr8(l(c.flags), 1);
+        mem::wr8(l(c.flags + 1), 0);
+        mem::wr16(l(c.code_sel), FLAT_DS);
+        mem::wr32(l(c.env), m.env_linear);
+        mem::wr16(l(c.env + 4), FLAT_DS);
+        mem::wr16(l(c.psp), m.dos.psp_sel);
     }
-    let dest = (l(0x178710) + 15) & !15;
+    let dest = (l(c.end) + 15) & !15;
     // empty command tail: "\0", then the program name over the second terminator
     let name = m.program.as_bytes();
     unsafe {
@@ -227,7 +250,7 @@ fn cstart_dos4g(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
     f.edi = dest + 1 + name.len() as u32 + 1;
     f.ebp = 0;
     crate::debug!("cstart: command line at {dest:#x}, program '{}'", m.program);
-    HookResult::Resume(l(0xbf3b3))
+    HookResult::Resume(l(c.resume))
 }
 
 /// fs:/gs: accesses of the asm polygon engine's near-plane clipper (ced83-cf4xx; reviewed

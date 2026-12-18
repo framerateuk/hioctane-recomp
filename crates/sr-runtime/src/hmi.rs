@@ -57,6 +57,27 @@ pub fn timer_register(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult 
     HookResult::Return(0)
 }
 
+/// The older SOS (3.x, Screamer 1995): `sosTIMERRegisterEvent(rate, callback, &handle)` with the
+/// callback a far pointer in CX:EBX (it ends in `retf`) and the handle's far pointer on the stack
+/// (offset, then selector: `ret 8`). `arg` = the link address where the HMI library starts (callers
+/// at or above it are its drivers, not the game).
+pub fn timer_register_far(m: &mut Machine, f: &mut HookFrame, arg: u32) -> HookResult {
+    let (rate, cb, out) = (f.eax, f.ebx, f.stack(1));
+    let caller = caller_link(m, f);
+    let internal = caller >= arg;
+    let sched = m.sched.as_ref().expect("scheduler");
+    let handle = sched.register_call(rate, cb, internal, true);
+    unsafe { mem::wr32(out, handle) };
+    crate::info!(
+        "sosTIMERRegisterEvent({rate} Hz, far {:#x}:{}) from link {caller:#x} -> handle {handle}{}",
+        f.ecx & 0xffff,
+        m.where_(cb),
+        if internal { " [HMI driver service: held until audio HLE]" } else { "" }
+    );
+    f.eax = SOS_NO_ERROR;
+    HookResult::Return(8)
+}
+
 /// `sosTIMERAlterEventRate(handle, rate)`
 pub fn timer_alter(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
     let ok = m.sched.as_ref().expect("scheduler").alter_rate(f.eax, f.edx);

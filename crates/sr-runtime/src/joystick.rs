@@ -156,12 +156,25 @@ pub mod controls_cfg {
     /// center, rest (mid of the noise range), noise range, port, scale above center,
     /// scale below center (`ST.EXE 0x19dcf, 0x13f34`).
     pub fn calibrate_device0(cfg: &mut [u8]) {
+        calibrate_device0_at(cfg, CALIBRATION, PORTS);
+    }
+
+    /// The same, at another layout's offsets (Screamer's file has no player 2 block).
+    pub fn calibrate_device0_at(cfg: &mut [u8], calibration: usize, ports: usize) {
         for axis in 0..4 {
-            let off = CALIBRATION + (axis * 10) * 0x1c;
+            let off = calibration + (axis * 10) * 0x1c;
             let one = f32::to_bits(1.0) as i32;
             put(cfg, off, [1, super::CENTER, super::CENTER, 1, super::PORT as i32, one, one]);
         }
-        cfg[PORTS..PORTS + 4].copy_from_slice(&super::PORT.to_le_bytes());
+        cfg[ports..ports + 4].copy_from_slice(&super::PORT.to_le_bytes());
+    }
+
+    /// Screamer's (1995) `CONTROLS.CFG` (1328 bytes): player 1's bindings, then the calibration
+    /// (4 axes x 10 devices) and the ports, as Rally's without player 2.
+    pub mod screamer1 {
+        pub const SIZE: usize = 1328;
+        pub const CALIBRATION: usize = 6 * 0x1c;
+        pub const PORTS: usize = CALIBRATION + 40 * 0x1c;
     }
 }
 

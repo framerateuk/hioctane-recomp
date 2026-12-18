@@ -256,6 +256,7 @@ fn screamer2_patch_from(path: &Path) -> Result<Vec<u8>, String> {
 /// The window's title: Screamer 2 when its program is run, else Rally.
 fn game_title(exe: &str) -> &'static str {
     let name = exe.rsplit(['\\', '/']).next().unwrap_or(exe);
+    if name.len() >= 5 && name[..5].eq_ignore_ascii_case("START") { return "Screamer"; }
     if SCREAMER2 || (name.len() >= 2 && name[..2].eq_ignore_ascii_case("S2")) { "Screamer 2" } else { "Screamer Rally" }
 }
 
@@ -265,6 +266,9 @@ fn prepare_install(c_root: &Path, game: &Path, controller: bool) -> Result<sr_in
     let sr = c_root.join("SR");
     let cfg_dir = sr.join("CONFIG");
     std::fs::create_dir_all(&cfg_dir).map_err(|e| e.to_string())?;
+    if is_screamer1(game) {
+        return prepare_screamer1(&sr, game, controller);
+    }
     let screamer_cfg = sr.join("SCREAMER.CFG");
     if !screamer_cfg.exists() {
         // install path, CD path, data path, install type — as written by INSTL.EXE for a
@@ -297,6 +301,75 @@ fn prepare_install(c_root: &Path, game: &Path, controller: bool) -> Result<sr_in
         s[off..off + 4].copy_from_slice(&v.to_le_bytes());
     }
     std::fs::write(&setup, &s).map_err(|e| e.to_string())?;
+    Ok(keys)
+}
+
+/// Screamer (1995) installed in `game`: its `SCREAMER.CFG` and a 1328-byte `CONFIG\DEFCTRL.CFG` (Rally's
+/// and Screamer 2's are 1496 bytes).
+fn is_screamer1(game: &Path) -> bool {
+    game.join("SCREAMER.CFG").is_file()
+        && std::fs::metadata(game.join("CONFIG").join("DEFCTRL.CFG")).is_ok_and(|m| m.len() == 1328)
+}
+
+/// Screamer's install files, in `C:\SR` over its folder: `SCREAMER.CFG` (install path, CD path, data path,
+/// install type, separated by tabs as its installer wrote them) and `CONFIG\SETUP.CFG` (144 bytes from its
+/// SETUP program: +00 the digital sound device, HMI ID, E016h = Sound Blaster 16) with no digital device yet,
+/// as the runtime does not replace this older HMI library's sound functions. `CONFIG\CONTROLS.CFG`: player 1
+/// on the keyboard defaults, or on the analog joystick as for Rally (`configure_controls`).
+fn prepare_screamer1(sr: &Path, game: &Path, controller: bool) -> Result<sr_input::KeyboardKeys, String> {
+    use sr_runtime::joystick::controls_cfg::{screamer1, *};
+    let defaults = std::fs::read(game.join("CONFIG").join("DEFCTRL.CFG")).map_err(|e| format!("CONFIG\\DEFCTRL.CFG: {e}"))?;
+    if defaults.len() != screamer1::SIZE {
+        return Err(format!("CONFIG\\DEFCTRL.CFG has an unexpected size ({} bytes)", defaults.len()));
+    }
+    let controls = sr.join("CONFIG").join("CONTROLS.CFG");
+    let mut cfg = match std::fs::read(&controls) {
+        Ok(c) if c.len() == screamer1::SIZE => c,
+        _ => defaults.clone(),
+    };
+    let key = |action: usize| {
+        let e = &defaults[PLAYER1 + action * 0x1c..];
+        let field = |i: usize| i32::from_le_bytes(e[i * 4..i * 4 + 4].try_into().unwrap());
+        if field(0) == 1 && field(2) == 1 { field(6) as u8 } else { 0 }
+    };
+    let keys = sr_input::KeyboardKeys {
+        accelerate: key(ACCELERATE),
+        brake: key(BRAKE),
+        left: key(STEER_LEFT),
+        right: key(STEER_RIGHT),
+        gear_up: key(GEAR_UP),
+        gear_down: key(GEAR_DOWN),
+    };
+    if controller {
+        // virtual joystick: axis 0 steering, 1 accelerate, 3 brake; buttons 1 / 2 gears
+        set_binding(&mut cfg, PLAYER1, ACCELERATE, Binding::Axis { axis: 1, dir: 1 });
+        set_binding(&mut cfg, PLAYER1, BRAKE, Binding::Axis { axis: 3, dir: 1 });
+        set_binding(&mut cfg, PLAYER1, STEER_LEFT, Binding::Axis { axis: 0, dir: -1 });
+        set_binding(&mut cfg, PLAYER1, STEER_RIGHT, Binding::Axis { axis: 0, dir: 1 });
+        set_binding(&mut cfg, PLAYER1, GEAR_UP, Binding::Button(1));
+        set_binding(&mut cfg, PLAYER1, GEAR_DOWN, Binding::Button(2));
+        calibrate_device0_at(&mut cfg, screamer1::CALIBRATION, screamer1::PORTS);
+    } else {
+        cfg[..screamer1::CALIBRATION].copy_from_slice(&defaults[..screamer1::CALIBRATION]);
+    }
+    std::fs::write(&controls, &cfg).map_err(|e| format!("cannot write {}: {e}", controls.display()))?;
+    log::write(
+        Level::Info,
+        format_args!("{}: player 1 uses the {}", controls.display(), if controller { "analog joystick (controller)" } else { "keyboard" }),
+    );
+    let screamer_cfg = sr.join("SCREAMER.CFG");
+    if !screamer_cfg.exists() {
+        std::fs::write(&screamer_cfg, b"C:\\SR\tD:\tC:\\SR\tc").map_err(|e| e.to_string())?;
+        log::write(Level::Info, format_args!("created {}", screamer_cfg.display()));
+    }
+    let setup = sr.join("CONFIG").join("SETUP.CFG");
+    let mut s = match std::fs::read(&setup).or_else(|_| std::fs::read(game.join("CONFIG").join("SETUP.CFG"))) {
+        Ok(b) if b.len() == 144 => b,
+        _ => return Err("CONFIG\\SETUP.CFG: not Screamer's (144 bytes)".into()),
+    };
+    s[0..4].copy_from_slice(&0u32.to_le_bytes());
+    std::fs::write(&setup, &s).map_err(|e| e.to_string())?;
+    log::write(Level::Info, format_args!("Screamer (1995): {} written, no digital sound device", setup.display()));
     Ok(keys)
 }
 

@@ -44,6 +44,8 @@ pub struct TimerEvent {
     pub countdown: u32,
     /// Registered by HMI driver code rather than the game (not run until audio HLE).
     pub internal: bool,
+    /// The callback ends in `retf` (older HMI SOS takes a far pointer: Screamer).
+    pub far: bool,
     pub calls: u64,
 }
 
@@ -115,10 +117,15 @@ impl Scheduler {
     }
 
     pub fn register(&self, rate_hz: u32, callback: u32, internal: bool) -> u32 {
+        self.register_call(rate_hz, callback, internal, false)
+    }
+
+    /// `far`: the callback returns with `retf`.
+    pub fn register_call(&self, rate_hz: u32, callback: u32, internal: bool, far: bool) -> u32 {
         let mut s = self.shared.lock().unwrap();
         let handle = (0..16).find(|h| !s.events.iter().any(|e| e.handle == *h)).unwrap_or(15);
         let divisor = ((self.base_hz / rate_hz.max(1) as f64).round() as u32).max(1);
-        s.events.push(TimerEvent { handle, rate_hz, callback, divisor, countdown: divisor, internal, calls: 0 });
+        s.events.push(TimerEvent { handle, rate_hz, callback, divisor, countdown: divisor, internal, far, calls: 0 });
         handle
     }
 
@@ -285,7 +292,7 @@ impl Pit {
     /// Run every pending tick's due callbacks, in order.
     fn run_ticks(&self, cw: u16) {
         loop {
-            let due: Vec<u32> = {
+            let due: Vec<(u32, u32)> = {
                 let mut s = self.shared.lock().unwrap();
                 if s.pending_ticks == 0 {
                     break;
@@ -298,14 +305,14 @@ impl Pit {
                         e.countdown = e.divisor;
                         if !e.internal {
                             e.calls += 1;
-                            due.push(e.callback);
+                            due.push((e.callback, if e.far { 2 } else { 0 }));
                         }
                     }
                 }
                 due
             };
-            for cb in due {
-                unsafe { crate::guest::call_on_stack(cb, self.stack.1, 0, cw as u32) };
+            for (cb, mode) in due {
+                unsafe { crate::guest::call_on_stack(cb, self.stack.1, mode, cw as u32) };
             }
         }
     }
@@ -409,7 +416,7 @@ impl Scheduler {
                 self.shared.lock().unwrap().scancodes.push_back(sc);
             }
             // timer callbacks due on this tick
-            let due: Vec<u32> = {
+            let due: Vec<(u32, u32)> = {
                 let mut s = self.shared.lock().unwrap();
                 let mut due = Vec::new();
                 for e in s.events.iter_mut() {
@@ -418,7 +425,7 @@ impl Scheduler {
                         e.countdown = e.divisor;
                         if !e.internal {
                             e.calls += 1;
-                            due.push(e.callback);
+                            due.push((e.callback, if e.far { 2 } else { 0 }));
                         }
                     }
                 }
@@ -436,8 +443,8 @@ impl Scheduler {
                 call(handler, 1);
                 m.set_vif(true);
             }
-            for cb in due {
-                call(cb, 0);
+            for (cb, mode) in due {
+                call(cb, mode);
             }
             self.delivered.fetch_add(1, Ordering::Relaxed);
         }

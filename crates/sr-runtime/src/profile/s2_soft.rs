@@ -58,7 +58,7 @@ fn install(m: &mut Machine, map: &'static [(u32, u32, i32)], segment_sites: &[(u
 /// The frame loop's one wait: the finished frame is shown here (`vga::frame`). With the cooperative timer
 /// (the Deck) the guest's timer interrupts are delivered here, the ticks it waits for at the pace of the
 /// wall clock; the run time limit ends here too.
-static TICK_WAIT: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+pub(super) static TICK_WAIT: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
 
 fn install_tick_wait(m: &mut Machine) -> Result<(), String> {
     let mut hits = Vec::new();
@@ -90,15 +90,15 @@ fn install_tick_wait(m: &mut Machine) -> Result<(), String> {
 ///   carousel, the fades): there the screen is shown and the cooperative timer serviced, at the VGA's 70 Hz.
 /// * the palette upload: index 0 to port 3c8h, then 768 bytes from ESI to port 3c9h (`rep`-less `outsb`
 ///   loop, 768 traps a call, once a frame in the fades).
-const RETRACE_WAIT: &[u8] = &[
+pub(super) const RETRACE_WAIT: &[u8] = &[
     0x66, 0xba, 0xd0, 0x03, 0x66, 0x83, 0xc2, 0x0a, 0xec, 0xa8, 0x08, 0x75, 0xfb, 0xec, 0xa8, 0x08, 0x74, 0xfb, 0xc3,
 ];
-const PALETTE_UPLOAD: &[u8] = &[
+pub(super) const PALETTE_UPLOAD: &[u8] = &[
     0xfc, 0xba, 0xc8, 0x03, 0x00, 0x00, 0x33, 0xc0, 0xee, 0xba, 0xc9, 0x03, 0x00, 0x00, 0xb9, 0x00, 0x03, 0x00, 0x00, 0x6e,
     0xe2, 0xfd, 0xc3,
 ];
 
-fn find_unique(m: &Machine, pattern: &[u8], what: &str) -> Result<u32, String> {
+pub(super) fn find_unique(m: &Machine, pattern: &[u8], what: &str) -> Result<u32, String> {
     let mut hits = Vec::new();
     for o in m.img.objects.iter().filter(|o| o.code) {
         let code = unsafe { crate::mem::slice(o.addr, o.size) };
@@ -134,7 +134,12 @@ thread_local! {
     static NEXT_RETRACE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
 }
 
-fn retrace_wait(m: &mut Machine, _f: &mut crate::cpu::HookFrame, _arg: u32) -> crate::hooks::HookResult {
+/// A frame was shown at a tick wait (the retrace wait then leaves presenting to it).
+pub(super) fn note_tick_frame() {
+    LAST_TICK_FRAME.with(|t| t.set(Some(std::time::Instant::now())));
+}
+
+pub(super) fn retrace_wait(m: &mut Machine, _f: &mut crate::cpu::HookFrame, _arg: u32) -> crate::hooks::HookResult {
     use std::time::{Duration, Instant};
     let now = Instant::now();
     // a screen whose frames go through the tick wait: shown and paced there
@@ -161,7 +166,7 @@ fn retrace_wait(m: &mut Machine, _f: &mut crate::cpu::HookFrame, _arg: u32) -> c
     crate::hooks::HookResult::Return(0)
 }
 
-fn palette_upload(m: &mut Machine, f: &mut crate::cpu::HookFrame, _arg: u32) -> crate::hooks::HookResult {
+pub(super) fn palette_upload(m: &mut Machine, f: &mut crate::cpu::HookFrame, _arg: u32) -> crate::hooks::HookResult {
     m.io_write(0x3c8, 1, 0);
     for i in 0..0x300 {
         m.io_write(0x3c9, 1, unsafe { crate::mem::rd8(f.esi + i) } as u32);
@@ -174,7 +179,7 @@ fn palette_upload(m: &mut Machine, f: &mut crate::cpu::HookFrame, _arg: u32) -> 
     crate::hooks::HookResult::Return(0)
 }
 
-fn tick_wait(m: &mut Machine, _f: &mut crate::cpu::HookFrame, tramp: u32) -> crate::hooks::HookResult {
+pub(super) fn tick_wait(m: &mut Machine, _f: &mut crate::cpu::HookFrame, tramp: u32) -> crate::hooks::HookResult {
     LAST_TICK_FRAME.with(|t| t.set(Some(std::time::Instant::now())));
     let &(counter, target) = TICK_WAIT.get().unwrap();
     if crate::time::deterministic() || crate::time::cooperative_timer() {

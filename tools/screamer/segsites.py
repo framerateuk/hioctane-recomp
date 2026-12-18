@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """List the fs:/gs:-prefixed instructions of a DOS/4GW (LE) program that a recursive disassembly reaches.
 
-    python3 segsites.py GAME.EXE [--gaps] > sites.txt          # "link-address bytes text" per line
+    python3 segsites.py GAME.EXE [--gaps] [--loads] > sites.txt          # "link-address bytes text" per line
 
 The disassembly starts at the entry point and at every code address a fixup names, and follows calls and
 jumps; data between functions is never read as code (a plain linear sweep finds hundreds of false fs:/gs:
 "instructions" in data). Code reached only through computed calls is missed by that: with `gaps`, a second pass
 also starts at each stretch of code bytes the first left unread (after its nop / int3 padding). Screamer 2's
 software programs keep four copies of the polygon clipper there; callers filter what that pass finds (it reads
-data too).
+data too). With `loads`, the instructions that load fs or gs are listed as well (`mov`, `pop`, `lfs` / `lgs`).
 Needs capstone (pip install capstone).
 """
 import os
@@ -21,7 +21,7 @@ import capstone  # noqa: E402
 from capstone import x86  # noqa: E402
 
 
-def sites(path, gaps=False):
+def sites(path, gaps=False, loads=False):
     img = load(path)
     mem = bytes(img.mem)
     code = [(o["base"], o["base"] + o["vsize"]) for o in img.objects if o["flags"] & 4]
@@ -46,6 +46,8 @@ def sites(path, gaps=False):
                 covered.update(range(a, a + ins.size))
                 b = ins.bytes
                 if b[0] in (0x64, 0x65) or (len(b) > 1 and b[0] in (0x66, 0xF2, 0xF3) and b[1] in (0x64, 0x65)):
+                    found[a] = (b.hex(), f"{ins.mnemonic} {ins.op_str}")
+                elif loads and (ins.mnemonic in ("lfs", "lgs") or (ins.mnemonic in ("mov", "pop") and ins.op_str[:3] in ("fs,", "gs,", "fs", "gs"))):
                     found[a] = (b.hex(), f"{ins.mnemonic} {ins.op_str}")
                 g = ins.groups
                 if x86.X86_GRP_JUMP in g or x86.X86_GRP_CALL in g:
@@ -79,5 +81,5 @@ def sites(path, gaps=False):
 
 
 if __name__ == "__main__":
-    for a, (hx, text) in sorted(sites(sys.argv[1], "--gaps" in sys.argv[2:]).items()):
+    for a, (hx, text) in sorted(sites(sys.argv[1], "--gaps" in sys.argv[2:], "--loads" in sys.argv[2:]).items()):
         print(f"{a:x} {hx} {text}")

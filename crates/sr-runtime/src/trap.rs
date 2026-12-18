@@ -32,7 +32,7 @@ const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 
 pub fn install() {
     unsafe {
-        AddVectoredExceptionHandler(1, Some(veh));
+        AddVectoredExceptionHandler(1, Some(veh_entry));
         windows_sys::Win32::System::Diagnostics::Debug::SetUnhandledExceptionFilter(Some(last_chance));
     }
 }
@@ -48,6 +48,10 @@ unsafe extern "system" fn last_chance(ep: *const EXCEPTION_POINTERS) -> i32 {
         ctx.dump()
     );
     crate::error!("  at {}", module_of(ctx.Eip));
+    crate::error!(
+        "  segments cs={:#06x} ds={:#06x} es={:#06x} fs={:#06x} gs={:#06x} ss={:#06x}; thread block {:#06x}",
+        ctx.SegCs, ctx.SegDs, ctx.SegEs, ctx.SegFs, ctx.SegGs, ctx.SegSs, unsafe { crate::guest::TEB_SEL }
+    );
     // on disk before anything that could fault again (a second fault ends the process)
     crate::log::flush();
     let thread = std::thread::current();
@@ -109,10 +113,36 @@ pub fn module_of(addr: u32) -> String {
     }
 }
 
+/// The handler's entry: FS back on the thread block before any Rust code runs. Wine (Proton) enters
+/// vectored handlers with the FS the guest had; a guest load of a real selector (the flat data one) does
+/// not trap, and with that FS every thread-local and Windows call of the handler reads linear memory.
+#[unsafe(naked)]
+unsafe extern "system" fn veh_entry(_ep: *mut EXCEPTION_POINTERS) -> i32 {
+    core::arch::naked_asm!(
+        "mov ax, word ptr [{teb}]",
+        "test ax, ax",
+        "jz 2f",
+        "mov cx, fs",
+        "cmp cx, ax",
+        "je 2f",
+        "mov fs, ax",
+        "2:",
+        "jmp {veh}",
+        teb = sym crate::guest::TEB_SEL,
+        veh = sym veh,
+    )
+}
+
 unsafe extern "system" fn veh(ep: *mut EXCEPTION_POINTERS) -> i32 {
     let Some(m) = crate::try_machine() else { return EXCEPTION_CONTINUE_SEARCH };
     let (rec, ctx) = unsafe { (&*(*ep).ExceptionRecord, &mut *(*ep).ContextRecord) };
     let eip = ctx.Eip;
+    // the guest resumes with the real FS; a real selector it had loaded becomes its virtual FS
+    let teb = unsafe { crate::guest::TEB_SEL } as u32;
+    if teb != 0 && ctx.SegFs & 0xffff != teb && (m.img.contains(eip) || m.arena.contains(eip)) {
+        crate::guest::guest_fs_loaded(ctx.SegFs as u16);
+        ctx.SegFs = teb;
+    }
     if m.step_trace.as_ref().is_some_and(|t| t.active) {
         if rec.ExceptionCode == EXCEPTION_SINGLE_STEP || rec.ExceptionCode == 0x4000_001e {
             return step_trace(m, ctx);
