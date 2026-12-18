@@ -38,6 +38,7 @@ fn install(m: &mut Machine, map: &'static [(u32, u32, i32)], segment_sites: &[(u
         crate::warn!("{e}");
     }
     install_tick_wait(m)?;
+    install_vga_routines(m)?;
     // fs:/gs: table accesses (engine clippers, the translucent span drawer's blend table): made to trap,
     // then translated by segjit (`s2_soft_sites.rs`; the program's own link addresses)
     let map = m.img.xlat.take();
@@ -83,7 +84,98 @@ fn install_tick_wait(m: &mut Machine) -> Result<(), String> {
     r
 }
 
+/// The VGA routines next to each other in all four programs, found by their bytes:
+/// * the vertical retrace wait: `mov dx, 3d0h / add dx, 0ah`, then `in al, dx / test al, 8` until bit 3 is
+///   clear and again until it is set. Some screens wait only on it, never on the tick wait (the main menu's
+///   carousel, the fades): there the screen is shown and the cooperative timer serviced, at the VGA's 70 Hz.
+/// * the palette upload: index 0 to port 3c8h, then 768 bytes from ESI to port 3c9h (`rep`-less `outsb`
+///   loop, 768 traps a call, once a frame in the fades).
+const RETRACE_WAIT: &[u8] = &[
+    0x66, 0xba, 0xd0, 0x03, 0x66, 0x83, 0xc2, 0x0a, 0xec, 0xa8, 0x08, 0x75, 0xfb, 0xec, 0xa8, 0x08, 0x74, 0xfb, 0xc3,
+];
+const PALETTE_UPLOAD: &[u8] = &[
+    0xfc, 0xba, 0xc8, 0x03, 0x00, 0x00, 0x33, 0xc0, 0xee, 0xba, 0xc9, 0x03, 0x00, 0x00, 0xb9, 0x00, 0x03, 0x00, 0x00, 0x6e,
+    0xe2, 0xfd, 0xc3,
+];
+
+fn find_unique(m: &Machine, pattern: &[u8], what: &str) -> Result<u32, String> {
+    let mut hits = Vec::new();
+    for o in m.img.objects.iter().filter(|o| o.code) {
+        let code = unsafe { crate::mem::slice(o.addr, o.size) };
+        hits.extend(code.windows(pattern.len()).enumerate().filter(|(_, w)| *w == pattern).map(|(i, _)| o.addr + i as u32));
+    }
+    let [site] = hits[..] else {
+        return Err(format!("{what}: {} candidates, expected one", hits.len()));
+    };
+    Ok(site)
+}
+
+fn install_vga_routines(m: &mut Machine) -> Result<(), String> {
+    let retrace = find_unique(m, RETRACE_WAIT, "retrace wait")?;
+    let palette = find_unique(m, PALETTE_UPLOAD, "palette upload")?;
+    // the program's own link addresses: the map is for Rally's
+    let map = m.img.xlat.take();
+    let r = (|| {
+        let retrace = m.img.to_link(retrace).ok_or("retrace wait outside the image")?;
+        let palette = m.img.to_link(palette).ok_or("palette upload outside the image")?;
+        m.install_hook("VGA retrace wait", retrace, RETRACE_WAIT, retrace_wait)?;
+        m.install_hook("VGA palette upload", palette, PALETTE_UPLOAD, palette_upload)?;
+        crate::info!("VGA: retrace wait at link {retrace:#x}, palette upload at link {palette:#x}");
+        Ok::<(), String>(())
+    })();
+    m.img.xlat = map;
+    r
+}
+
+thread_local! {
+    /// When the tick wait last showed a frame (guest thread).
+    static LAST_TICK_FRAME: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    /// The next 70 Hz retrace (guest thread).
+    static NEXT_RETRACE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+
+fn retrace_wait(m: &mut Machine, _f: &mut crate::cpu::HookFrame, _arg: u32) -> crate::hooks::HookResult {
+    use std::time::{Duration, Instant};
+    let now = Instant::now();
+    // a screen whose frames go through the tick wait: shown and paced there
+    if LAST_TICK_FRAME.with(|t| t.get()).is_some_and(|t| now.duration_since(t) < Duration::from_millis(60)) {
+        return crate::hooks::HookResult::Return(0);
+    }
+    let period = Duration::from_secs_f64(1.0 / 70.0);
+    NEXT_RETRACE.with(|next| {
+        let base = next.get().filter(|d| now.saturating_duration_since(*d) < Duration::from_millis(100)).unwrap_or(now);
+        let deadline = base + period;
+        next.set(Some(deadline));
+        if deadline > now {
+            std::thread::sleep(deadline - now);
+        }
+    });
+    if crate::time::cooperative_timer() && !crate::time::deterministic() {
+        if let Some(s) = m.sched.as_ref() {
+            s.cooperative_frame();
+        }
+    }
+    crate::vga::RETRACE_FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::vga::frame();
+    crate::stop_point(m);
+    crate::hooks::HookResult::Return(0)
+}
+
+fn palette_upload(m: &mut Machine, f: &mut crate::cpu::HookFrame, _arg: u32) -> crate::hooks::HookResult {
+    m.io_write(0x3c8, 1, 0);
+    for i in 0..0x300 {
+        m.io_write(0x3c9, 1, unsafe { crate::mem::rd8(f.esi + i) } as u32);
+    }
+    // as the loop leaves them
+    f.esi += 0x300;
+    f.ecx = 0;
+    f.eax = 0;
+    f.edx = 0x3c9;
+    crate::hooks::HookResult::Return(0)
+}
+
 fn tick_wait(m: &mut Machine, _f: &mut crate::cpu::HookFrame, tramp: u32) -> crate::hooks::HookResult {
+    LAST_TICK_FRAME.with(|t| t.set(Some(std::time::Instant::now())));
     let &(counter, target) = TICK_WAIT.get().unwrap();
     if crate::time::deterministic() || crate::time::cooperative_timer() {
         if let Some(s) = m.sched.as_ref() {

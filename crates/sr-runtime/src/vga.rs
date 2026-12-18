@@ -106,6 +106,8 @@ pub fn init(m: &mut Machine) -> Result<(), String> {
         pixels: Vec::new(),
         px: Vec::new(),
         mask: Vec::new(),
+        frames: 0,
+        last_report: std::time::Instant::now(),
     });
     Ok(())
 }
@@ -172,6 +174,7 @@ pub fn set_bank(bank: u32) -> bool {
         w.copy_from_slice(&s.frame[new..new + WINDOW_SIZE as usize]);
         s.bank = bank;
         s.changes += 1;
+        BANK_SWITCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     true
 }
@@ -316,7 +319,14 @@ struct Presenter {
     pixels: Vec<u8>,
     px: Vec<u16>,
     mask: Vec<bool>,
+    /// frames shown since the last debug report, and when that was
+    frames: u32,
+    last_report: std::time::Instant,
 }
+
+/// Debug report counters: frames shown from the retrace wait (`profile::s2_soft`), bank switches.
+pub static RETRACE_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static BANK_SWITCHES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 static PRESENTER: Mutex<Option<Presenter>> = Mutex::new(None);
 
@@ -329,6 +339,23 @@ pub fn frame() {
         if enabled() { snapshot(&s, &mut p.pixels) } else { None }
     };
     let Some((w, h, pal)) = snap else { return };
+    p.frames += 1;
+    if crate::log::enabled(crate::log::Level::Debug) && p.last_report.elapsed().as_secs() >= 2 {
+        use std::sync::atomic::Ordering::Relaxed;
+        let drawn = p.pixels.iter().filter(|&&i| i != 0).count();
+        let colours = pal.iter().filter(|c| **c != [0, 0, 0]).count();
+        crate::debug!(
+            "VGA: {} frames ({} at the retrace wait), {} bank switches in {:.1} s; {w}x{h}, bank {}, {drawn} of {} pixels not 0, {colours} palette entries not black",
+            p.frames,
+            RETRACE_FRAMES.swap(0, Relaxed),
+            BANK_SWITCHES.swap(0, Relaxed),
+            p.last_report.elapsed().as_secs_f32(),
+            bank(),
+            p.pixels.len()
+        );
+        p.frames = 0;
+        p.last_report = std::time::Instant::now();
+    }
     if let Some(b) = p.backend.as_mut() {
         if p.opened != Some((w, h)) {
             if let Err(e) = b.open(w, h) {
