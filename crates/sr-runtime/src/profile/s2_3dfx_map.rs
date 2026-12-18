@@ -579,6 +579,7 @@ pub const S2_3DFX_MAP: &[(u32, u32, i32)] = &[
     (0xc8a7a, 0xc9ac6, 6762),
     (0xc9c40, 0xca0b7, 6384),
     (0xca0b6, 0xca13c, 6772),
+    (0xca4a0, 0xca7d8, 6752),
     (0xca7d8, 0xccaed, 6752),
     (0xccb2a, 0xccb88, 6761),
     (0xccbbe, 0xccbcb, 6762),
