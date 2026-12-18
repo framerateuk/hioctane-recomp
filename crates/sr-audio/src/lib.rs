@@ -34,6 +34,8 @@ pub struct Voice {
     pub left: f32,
     pub right: f32,
     pub looping: bool,
+    /// Where a loop goes back to (frames; 0 = the whole sample loops).
+    pub loop_start: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -102,7 +104,8 @@ impl MixerState {
                 let mut i = voice.pos as usize;
                 if i >= n {
                     if voice.looping && n > 0 {
-                        voice.pos -= n as f64;
+                        let start = (voice.loop_start as usize).min(n - 1) as f64;
+                        voice.pos = start + (voice.pos - n as f64) % (n as f64 - start);
                         i = voice.pos as usize;
                     } else {
                         return false;
@@ -138,7 +141,8 @@ impl MixerState {
                     let mut i = voice.pos as usize;
                     if i >= n {
                         if voice.looping && n > 0 {
-                            voice.pos %= n as f64;
+                            let start = (voice.loop_start as usize).min(n - 1) as f64;
+                            voice.pos = start + (voice.pos - n as f64) % (n as f64 - start);
                             i = voice.pos as usize;
                         } else {
                             continue;
@@ -397,7 +401,7 @@ mod tests {
     }
 
     fn voice(samples: Vec<f32>, rate: u32) -> Voice {
-        Voice { id: 1, samples: Arc::new(samples), channels: 1, rate, pos: 0.0, left: 1.0, right: 1.0, looping: false }
+        Voice { id: 1, samples: Arc::new(samples), channels: 1, rate, pos: 0.0, left: 1.0, right: 1.0, looping: false, loop_start: 0 }
     }
 
     #[test]

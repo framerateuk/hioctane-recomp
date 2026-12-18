@@ -96,11 +96,14 @@ pub struct Digi {
     cache: std::collections::HashMap<(u32, u32, u32, bool, u64), Arc<Vec<f32>>>,
     pub starts: u64,
     logged: u32,
+    /// SOS 3.x (`sos3`): its voices and the driver's mixing rate.
+    v3: Vec<Option<sos3::V3>>,
+    rate3: u32,
 }
 
 impl Digi {
     pub fn new(audio: Option<sr_audio::Audio>) -> Digi {
-        Digi { audio, voices: (0..VOICES).map(|_| None).collect(), master: 0x7fff, cache: Default::default(), starts: 0, logged: 0 }
+        Digi { audio, voices: (0..VOICES).map(|_| None).collect(), master: 0x7fff, cache: Default::default(), starts: 0, logged: 0, v3: (0..VOICES).map(|_| None).collect(), rate3: 11025 }
     }
 
     fn playing(&self, h: usize) -> bool {
@@ -252,6 +255,7 @@ pub fn start_sample(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
                 left: l,
                 right: r,
                 looping: loops == u32::MAX,
+                loop_start: 0,
             });
         }
     }
@@ -359,4 +363,317 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
     m.install_hook_arg("sosDIGISetSampleRate", 0xd8586, P6, voice_field, rec::RATE)?;
     m.install_hook_arg("sosDIGIGetSampleRate", 0xd860c, P5, voice_field, rec::RATE | 0x8000_0000)?;
     Ok(())
+}
+
+/// HMI SOS 3.x digital audio (Screamer, 1995), replaced at API level like SOS 4 above. The game's sample records
+/// are `_SOS_START_SAMPLE` with every WORD 4 bytes and every far pointer 8 (74h bytes); all samples play at the
+/// driver's rate (`sosDIGIInitDriver`'s init record +10h, 11025 Hz), a voice's pitch (16.16) scales it.
+/// Far pointer arguments come as CX:EBX (the record) or on the stack (offset, then selector).
+pub mod sos3 {
+    use super::*;
+
+    pub mod rec {
+        pub const DATA: u32 = 0x00; // far pointer: offset, selector at +4
+        pub const SIZE: u32 = 0x08;
+        pub const LOOPS: u32 = 0x0c; // -1 = until stopped
+        pub const CHANNEL: u32 = 0x10;
+        pub const VOLUME: u32 = 0x14;
+        pub const ID: u32 = 0x18;
+        pub const FLAGS: u32 = 0x28; // 40h: loop from LOOP_POINT
+        pub const LOOP_POINT: u32 = 0x30; // bytes (= frames: 8-bit mono)
+        pub const PITCH: u32 = 0x38; // 16.16, 0 = 1.0
+        pub const PAN: u32 = 0x40;
+    }
+    pub const SIZE: usize = 0x74;
+
+    pub struct V3 {
+        record: [u8; SIZE],
+        audio_id: u32,
+        pitch: u32,
+    }
+
+    impl V3 {
+        fn field(&self, off: u32) -> u32 {
+            u32::from_le_bytes(self.record[off as usize..off as usize + 4].try_into().unwrap())
+        }
+    }
+
+    fn linear(m: &Machine, off: u32, sel: u32) -> u32 {
+        m.sel.get(sel as u16).map_or(off, |d| d.base.wrapping_add(off))
+    }
+
+    fn handle(f: &HookFrame) -> Option<usize> {
+        let h = f.edx as usize;
+        (h < VOICES).then_some(h)
+    }
+
+    fn playing(d: &Digi, h: usize) -> bool {
+        match (&d.v3[h], &d.audio) {
+            (Some(v), Some(a)) => a.is_playing(v.audio_id),
+            _ => false,
+        }
+    }
+
+    fn gains(d: &Digi, v: &V3) -> (f32, f32) {
+        let vol = v.field(rec::VOLUME);
+        let m = (d.master & 0x7fff) as f32 / 32767.0;
+        let (l, r) = if vol > 0xffff { ((vol >> 16) & 0x7fff, vol & 0x7fff) } else { (vol.min(0x7fff), vol.min(0x7fff)) };
+        // the records leave the pan 0 (centre); one set by `set_word` carries bit 16
+        let pan = v.field(rec::PAN);
+        let pan = if pan & 0x1_0000 == 0 && pan & 0xffff == 0 { 0x8000 } else { pan & 0xffff } as f32;
+        let pl = ((65535.0 - pan) / 32768.0).min(1.0);
+        let pr = (pan / 32768.0).min(1.0);
+        (l as f32 / 32767.0 * m * pl, r as f32 / 32767.0 * m * pr)
+    }
+
+    fn rate(d: &Digi, pitch: u32) -> u32 {
+        ((d.rate3 as u64 * pitch as u64) >> 16).clamp(1, 200_000) as u32
+    }
+
+    /// Start `record` on voice `h` (replacing what plays there), at `pitch` (None: the record's).
+    fn start(m: &mut Machine, h: usize, src: u32, pitch: Option<u32>) {
+        let mut record = [0u8; SIZE];
+        record.copy_from_slice(unsafe { mem::slice(src, SIZE as u32) });
+        let mut v = V3 { record, audio_id: 0, pitch: 0 };
+        v.pitch = pitch.unwrap_or(match v.field(rec::PITCH) {
+            0 => 0x10000,
+            p => p,
+        });
+        let data = linear(m, v.field(rec::DATA), v.field(rec::DATA + 4) & 0xffff);
+        let size = v.field(rec::SIZE);
+        let loops = v.field(rec::LOOPS);
+        let d = &mut m.digi;
+        d.starts += 1;
+        if d.logged < 48 {
+            d.logged += 1;
+            let words: Vec<String> = (0..SIZE as u32).step_by(4).map(|o| format!("{:x}", v.field(o))).collect();
+            let head = if data != 0 && size > 0 { unsafe { mem::slice(data, size.min(12)) }.to_vec() } else { Vec::new() };
+            crate::info!("SOS3 start -> voice {h}: record [{}] data {:02x?}", words.join(" "), head);
+        }
+        if let Some(old) = d.v3[h].take() {
+            if let Some(a) = &d.audio {
+                a.stop(old.audio_id);
+            }
+        }
+        if let Some(a) = &d.audio {
+            if data != 0 && size > 0 && size < 64 << 20 {
+                let bytes = unsafe { mem::slice(data, size) };
+                let key = (data, size, 8, true, fnv(bytes));
+                let pcm = d.cache.entry(key).or_insert_with(|| Arc::new(decode(bytes, 8, true))).clone();
+                let (l, r) = gains(d, &v);
+                v.audio_id = a.play(sr_audio::Voice {
+                    id: 0,
+                    samples: pcm,
+                    channels: 1,
+                    rate: rate(d, v.pitch),
+                    pos: 0.0,
+                    left: l,
+                    right: r,
+                    looping: loops == u32::MAX,
+                    // flag 40h: loop from the loop point (+30h); the game's records loop whole
+                    loop_start: if v.field(rec::FLAGS) & 0x40 != 0 { v.field(rec::LOOP_POINT) } else { 0 },
+                });
+            }
+        }
+        d.v3[h] = Some(v);
+    }
+
+    /// sosDIGIInitSystem, sosDIGIUnInitSystem, sosDIGIUnInitDriver: nothing to do.
+    pub fn ok(_m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
+        f.eax = SOS_NO_ERROR;
+        HookResult::Return(0)
+    }
+
+    /// `sosDIGIInitDriver(device, far &hardware, far &init, far &handle)` (`ret 10h`): driver 0 on the native
+    /// mixer; the init record's driver service (+1Ch far pointer, registered by the game as a timer event) null.
+    pub fn init_driver(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
+        let init = linear(m, f.stack(1), f.stack(2) & 0xffff);
+        let out = linear(m, f.stack(3), f.stack(4) & 0xffff);
+        let rate = unsafe { mem::rd32(init + 0x10) };
+        unsafe {
+            mem::wr32(out, 0);
+            mem::wr32(init + 0x1c, 0);
+            mem::wr32(init + 0x20, 0);
+        }
+        if (4000..=48000).contains(&rate) {
+            m.digi.rate3 = rate;
+        }
+        crate::info!(
+            "SOS3 sosDIGIInitDriver: device {:#x}, rate {rate} Hz -> native mixer{}",
+            f.eax,
+            if m.digi.audio.is_some() { "" } else { " (no audio output)" }
+        );
+        f.eax = SOS_NO_ERROR;
+        HookResult::Return(16)
+    }
+
+    /// `sosDIGIStartSample(driver, far &record)` -> voice, or -1 if none is free.
+    pub fn start_sample(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
+        let src = linear(m, f.ebx, f.ecx & 0xffff);
+        let Some(h) = (0..VOICES).find(|&h| !playing(&m.digi, h)) else {
+            f.eax = u32::MAX;
+            return HookResult::Return(0);
+        };
+        if m.digi.logged < 64 {
+            let st: Vec<String> = (0..12).filter_map(|i| m.img.to_link(f.stack(i)).filter(|&l| l < 0xc0000).map(|l| format!("{l:#x}"))).collect();
+            crate::info!("SOS3 start, code on the stack: {}", st.join(" "));
+        }
+        start(m, h, src, None);
+        f.eax = h as u32;
+        HookResult::Return(0)
+    }
+
+    /// `sosDIGIContinueSample(driver, voice, far &record)`: the voice goes on with another sample (the engine's,
+    /// as the revs change), at its current pitch.
+    pub fn continue_sample(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
+        let src = linear(m, f.ebx, f.ecx & 0xffff);
+        f.eax = match handle(f) {
+            Some(h) => {
+                let pitch = m.digi.v3[h].as_ref().map(|v| v.pitch);
+                start(m, h, src, pitch);
+                SOS_NO_ERROR
+            }
+            None => SOS_INVALID_HANDLE,
+        };
+        HookResult::Return(0)
+    }
+
+    /// `sosDIGIStopSample(driver, voice)`.
+    pub fn stop_sample(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
+        if m.digi.logged < 64 {
+            m.digi.logged += 1;
+            crate::info!("SOS3 stop voice {} from link {:#x}", f.edx, m.img.to_link(f.stack(0)).unwrap_or(0));
+        }
+        let d = &mut m.digi;
+        f.eax = match handle(f) {
+            Some(h) => {
+                if let (Some(v), Some(a)) = (&d.v3[h], &d.audio) {
+                    a.stop(v.audio_id);
+                }
+                SOS_NO_ERROR
+            }
+            None => SOS_INVALID_HANDLE,
+        };
+        HookResult::Return(0)
+    }
+
+    /// `sosDIGISampleDone(driver, voice)` -> 1 when it has finished.
+    pub fn sample_done(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
+        f.eax = match handle(f) {
+            Some(h) => (!playing(&m.digi, h)) as u32,
+            None => SOS_INVALID_HANDLE,
+        };
+        HookResult::Return(0)
+    }
+
+    /// `sosDIGISamplesPlaying(driver)` -> how many voices play (the game's stop-all loop runs until 0).
+    pub fn samples_playing(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
+        f.eax = (0..VOICES).filter(|&h| playing(&m.digi, h)).count() as u32;
+        HookResult::Return(0)
+    }
+
+    /// `c6af6(driver, voice, pitch)`: a playing voice's pitch (16.16) -> the previous one, 0 if it is not playing.
+    pub fn set_pitch(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
+        let Some(h) = handle(f) else {
+            f.eax = 0;
+            return HookResult::Return(0);
+        };
+        let pitch = f.ebx.max(1);
+        let is = playing(&m.digi, h);
+        let d = &mut m.digi;
+        f.eax = 0;
+        if is {
+            let r = rate(d, pitch);
+            if let Some(v) = d.v3[h].as_mut() {
+                f.eax = std::mem::replace(&mut v.pitch, pitch);
+                if let Some(a) = &d.audio {
+                    a.update_voice(v.audio_id, |x| x.rate = r);
+                }
+            }
+        }
+        HookResult::Return(0)
+    }
+
+    /// `c667d(driver, voice, volume)` (`arg` = VOLUME) and `c6920(driver, voice, pan)` (`arg` = PAN): one field of
+    /// a playing voice (a car's sound by its distance and side) -> the previous value, 0 if it is not playing.
+    pub fn set_word(m: &mut Machine, f: &mut HookFrame, arg: u32) -> HookResult {
+        f.eax = 0;
+        let Some(h) = handle(f) else {
+            return HookResult::Return(0);
+        };
+        if !playing(&m.digi, h) {
+            return HookResult::Return(0);
+        }
+        let value = f.ebx & 0xffff;
+        let d = &mut m.digi;
+        if d.logged < 64 {
+            d.logged += 1;
+            crate::info!("SOS3 voice {h}: {} {value:#x}", if arg == rec::VOLUME { "volume" } else { "pan" });
+        }
+        if let Some(v) = d.v3[h].as_mut() {
+            let o = arg as usize;
+            let old = u32::from_le_bytes(v.record[o..o + 4].try_into().unwrap());
+            let new = if arg == rec::PAN { value | 0x1_0000 } else { value };
+            v.record[o..o + 4].copy_from_slice(&new.to_le_bytes());
+            f.eax = old & 0xffff;
+        }
+        if let Some(v) = d.v3[h].as_ref() {
+            let (l, r) = gains(d, v);
+            if let Some(a) = &d.audio {
+                a.update_voice(v.audio_id, |x| {
+                    x.left = l;
+                    x.right = r;
+                });
+            }
+        }
+        HookResult::Return(0)
+    }
+
+    /// `c6bde(driver, voice)` -> the voice's sample ID (kept after it ends; 0 before its first sample).
+    pub fn get_sample_id(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
+        f.eax = handle(f).and_then(|h| m.digi.v3[h].as_ref()).map_or(0, |v| v.field(rec::ID) as u16 as i16 as i32 as u32);
+        HookResult::Return(0)
+    }
+
+    /// `c6c73(driver, volume)`: the master volume (0..7FFFh).
+    pub fn set_master_volume(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
+        let d = &mut m.digi;
+        d.master = f.edx & 0x7fff;
+        crate::debug!("SOS3 master volume {:#x}", d.master);
+        for h in 0..VOICES {
+            if let (Some(v), Some(a)) = (&d.v3[h], &d.audio) {
+                let (l, r) = gains(d, v);
+                a.update_voice(v.audio_id, |x| {
+                    x.left = l;
+                    x.right = r;
+                });
+            }
+        }
+        f.eax = SOS_NO_ERROR;
+        HookResult::Return(0)
+    }
+
+    /// Install at STARTH's link addresses less `shift` (STARTL: 2B0h).
+    pub fn install(m: &mut Machine, shift: u32) -> Result<(), String> {
+        const P4: &[u8] = &[0x51, 0x56, 0x57, 0x55, 0x89, 0xe5]; // push ecx, esi, edi, ebp
+        const P4D: &[u8] = &[0x52, 0x56, 0x57, 0x55, 0x89, 0xe5]; // push edx, esi, edi, ebp
+        const P5: &[u8] = &[0x53, 0x51, 0x56, 0x57, 0x55, 0x89, 0xe5]; // push ebx, ecx, esi, edi, ebp
+        const P6: &[u8] = &[0x53, 0x51, 0x52, 0x56, 0x57, 0x55, 0x89, 0xe5]; // push ebx, ecx, edx, esi, edi, ebp
+        let a = |x: u32| x - shift;
+        m.install_hook("SOS3 sosDIGIInitSystem", a(0xc8f81), P4, ok)?;
+        m.install_hook("SOS3 sosDIGIUnInitSystem", a(0xc8ffa), P6, ok)?;
+        m.install_hook("SOS3 sosDIGIInitDriver", a(0xc903a), P4D, init_driver)?;
+        m.install_hook("SOS3 sosDIGIUnInitDriver", a(0xc98f9), P4, ok)?;
+        m.install_hook("SOS3 sosDIGIStartSample", a(0xc9db5), P4D, start_sample)?;
+        m.install_hook("SOS3 sosDIGIStopSample", a(0xca3c9), P5, stop_sample)?;
+        m.install_hook("SOS3 sosDIGIContinueSample", a(0xca477), &[0x56, 0x57, 0x55, 0x89, 0xe5], continue_sample)?;
+        m.install_hook("SOS3 sosDIGISampleDone", a(0xca815), P5, sample_done)?;
+        m.install_hook("SOS3 sosDIGISamplesPlaying", a(0xca915), P6, samples_playing)?;
+        m.install_hook("SOS3 set pitch", a(0xc6af6), P4, set_pitch)?;
+        m.install_hook("SOS3 get sample ID", a(0xc6bde), P5, get_sample_id)?;
+        m.install_hook_arg("SOS3 set volume", a(0xc667d), P4, set_word, rec::VOLUME)?;
+        m.install_hook_arg("SOS3 set pan", a(0xc6920), P4, set_word, rec::PAN)?;
+        m.install_hook("SOS3 master volume", a(0xc6c73), P5, set_master_volume)?;
+        Ok(())
+    }
 }

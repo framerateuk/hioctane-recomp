@@ -64,7 +64,8 @@ pub fn timer_register(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult 
 pub fn timer_register_far(m: &mut Machine, f: &mut HookFrame, arg: u32) -> HookResult {
     let (rate, cb, out) = (f.eax, f.ebx, f.stack(1));
     let caller = caller_link(m, f);
-    let internal = caller >= arg;
+    // a null callback: the digital driver's service, left out by the native mixer (`sos_digi::sos3`)
+    let internal = caller >= arg || cb == 0;
     let sched = m.sched.as_ref().expect("scheduler");
     let handle = sched.register_call(rate, cb, internal, true);
     unsafe { mem::wr32(out, handle) };

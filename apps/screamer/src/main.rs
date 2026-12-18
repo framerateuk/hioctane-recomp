@@ -367,9 +367,13 @@ fn prepare_screamer1(sr: &Path, game: &Path, controller: bool) -> Result<sr_inpu
         Ok(b) if b.len() == 144 => b,
         _ => return Err("CONFIG\\SETUP.CFG: not Screamer's (144 bytes)".into()),
     };
-    s[0..4].copy_from_slice(&0u32.to_le_bytes());
+    // the digital device: a Sound Blaster 16 (E016h, the CD installer's choice) for the native mixer (the runtime
+    // replaces the HMI digital library); earlier builds wrote 0 here (no sound effects)
+    if u32::from_le_bytes(s[0..4].try_into().unwrap()) == 0 {
+        s[0..4].copy_from_slice(&0xe016u32.to_le_bytes());
+    }
     std::fs::write(&setup, &s).map_err(|e| e.to_string())?;
-    log::write(Level::Info, format_args!("Screamer (1995): {} written, no digital sound device", setup.display()));
+    log::write(Level::Info, format_args!("Screamer (1995): {} written, digital device {:#x}", setup.display(), u32::from_le_bytes(s[0..4].try_into().unwrap())));
     Ok(keys)
 }
 

@@ -8,8 +8,8 @@
 //! * the frame timer (wait for 2 ticks, then the elapsed time is the step), the retrace wait and the palette
 //!   upload, found by their bytes; and the engine's fs: / gs: table accesses (`screamer_sites.rs`).
 //!
-//! No sound yet: the launcher writes "no digital device" into `CONFIG\SETUP.CFG`, so the game never calls the
-//! HMI digital audio functions (left unhooked). CD music goes through MSCDEX as for the others.
+//! Sound effects: the HMI SOS 3.x digital functions replaced on the native mixer (`sos_digi::sos3`); the
+//! launcher's `CONFIG\SETUP.CFG` names a Sound Blaster 16. CD music goes through MSCDEX as for the others.
 
 use super::s2_soft;
 use crate::Machine;
@@ -79,6 +79,9 @@ fn install(m: &mut Machine, p: &Program) -> Result<(), String> {
         m.install_hook("joystick buttons", 0x10257, &[0x8b, 0xd0, 0x33, 0xc0, 0xec], joystick::read_buttons)?;
         m.install_hook("joystick axis", 0x10263, &[0x51, 0x57, 0x8b, 0xda, 0x81, 0xeb], joystick::read_axis)?;
     }
+
+    // HMI SOS 3.x digital audio on the native mixer (STARTL's library is 2B0h lower than STARTH's)
+    crate::sos_digi::sos3::install(m, if p.cstart == 1 { 0x2b0 } else { 0 })?;
 
     super::strt3fx::install_observers(m);
     if let Err(e) = crate::vga::init(m) {
