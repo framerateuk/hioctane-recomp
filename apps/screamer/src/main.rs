@@ -126,7 +126,36 @@ fn parse_args() -> Result<Args, String> {
             _ => return Err(format!("unknown argument {k}")),
         }
     }
+    if a.folder.is_none() && a.disc.is_none() {
+        screamer2_beside(&exe_dir, &mut a);
+    }
     Ok(a)
+}
+
+/// Screamer 2 set up next to the program, run when no game is named on the command line: the
+/// installed game in `S2\` (`S2_3DFX.EXE`, the 3dfx patch) and its CD image in `disc\`
+/// (`SCREAM2.cue` first, else the first .cue, .iso or .mds there).
+fn screamer2_beside(exe_dir: &Path, a: &mut Args) {
+    const EXE: &str = "S2_3DFX.EXE";
+    let folder = exe_dir.join("S2");
+    if !folder.join(EXE).is_file() {
+        return;
+    }
+    let discs = exe_dir.join("disc");
+    let mut images: Vec<PathBuf> = std::fs::read_dir(&discs)
+        .map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).collect())
+        .unwrap_or_default();
+    images.retain(|p| p.extension().is_some_and(|x| ["cue", "iso", "mds"].iter().any(|k| x.eq_ignore_ascii_case(k))));
+    images.sort_by_key(|p| (!p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("SCREAM2.cue")), p.clone()));
+    a.disc = images.into_iter().next();
+    a.folder = Some(folder);
+    a.exe = EXE.into();
+}
+
+/// The window's title: Screamer 2 when its program is run, else Rally.
+fn game_title(exe: &str) -> &'static str {
+    let name = exe.rsplit(['\\', '/']).next().unwrap_or(exe);
+    if name.len() >= 2 && name[..2].eq_ignore_ascii_case("S2") { "Screamer 2" } else { "Screamer Rally" }
 }
 
 /// Create the files the original installer and SETUP program would have written.
@@ -550,7 +579,7 @@ fn main() -> ExitCode {
     sr_runtime::native::camera::set_enabled(settings.camera_collision);
     let key_sink = Box::new(key_event.clone());
     let mode = if args.fullscreen { sr_render::window::WindowMode::Borderless } else { session_window_mode(settings.window) };
-    let window = match sr_render::window::spawn("Screamer Rally", settings.width, settings.height, mode, key_sink) {
+    let window = match sr_render::window::spawn(game_title(&args.exe), settings.width, settings.height, mode, key_sink) {
         Ok(w) => w,
         Err(e) => {
             log::write(Level::Error, format_args!("cannot create the window: {e}"));

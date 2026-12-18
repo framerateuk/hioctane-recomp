@@ -12,11 +12,12 @@ mod map;
 pub fn install(m: &mut Machine) -> Result<(), String> {
     m.img.xlat = Some(map::S2_3DFX_MAP);
     m.lenient = true;
-    // the game draws through its own Glide calls: Rally's renderer and data readers stay out
-    // SR_S2_EXTRAS=1 (test): Rally's extras installed as well (Claude Renderer, detail, visibility, camera ...)
-    m.core_only = std::env::var("SR_S2_EXTRAS").map_or(true, |v| v.trim() != "1");
-    if !m.core_only {
-        crate::warn!("Screamer 2: Rally's extras installed (SR_S2_EXTRAS=1, test)");
+    // Rally's extras (Claude Renderer, detail, visibility, draw distance, interpolation ...) are
+    // installed as for Rally, so graphics.renderer chooses as there; SR_S2_EXTRAS=0 leaves them
+    // out (the game's own Glide drawing only, as the first Screamer 2 builds ran)
+    m.core_only = std::env::var("SR_S2_EXTRAS").is_ok_and(|v| v.trim() == "0");
+    if m.core_only {
+        crate::warn!("Screamer 2: Rally's extras left out (SR_S2_EXTRAS=0)");
     }
     crate::info!("Screamer 2: Rally's profile through an address map of {} ranges", map::S2_3DFX_MAP.len());
     super::strt3fx::install(m)
