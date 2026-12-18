@@ -73,6 +73,10 @@ pub struct TextureData {
     /// (see [`TexFormat::bytes_per_pixel`]; 16-bit texels little-endian).
     pub pixels: Vec<u8>,
     pub mipmaps: Mipmaps,
+    /// The texture's own colour key (`0x00RRGGBB`, as `Transparency::ChromaKey`), used in place of a colour-keyed
+    /// material's key for this texture: the frames of one animated material can have different keys
+    /// (Screamer 2's wheels). `None`: the material's key.
+    pub key: Option<u32>,
 }
 
 /// Texel formats (the Glide formats the game can use, plus already expanded RGBA).

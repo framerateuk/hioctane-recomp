@@ -191,11 +191,11 @@ fn textures() -> Vec<TextureData> {
             px[y * 256 + x] = (128 + n - 32 + wave + seam).clamp(0, 255) as u8;
         }
     }
-    t.push(TextureData { width: 256, height: 256, format: TexFormat::Indexed8 { palette: grass }, pixels: px, mipmaps: Mipmaps::Generate });
+    t.push(TextureData { width: 256, height: 256, format: TexFormat::Indexed8 { palette: grass }, pixels: px, mipmaps: Mipmaps::Generate, key: None });
     // 1: checker, 128 x 128 paletted (gradient palette)
     let pal = palette(|i| (i, 255 - i, 128 + i / 2));
     let px: Vec<u8> = (0..128 * 128).map(|i| { let (x, y) = (i % 128, i / 128); if (x / 16 + y / 16) % 2 == 0 { (x * 2) as u8 } else { 255 - (y * 2) as u8 } }).collect();
-    t.push(TextureData { width: 128, height: 128, format: TexFormat::Indexed8 { palette: pal }, pixels: px, mipmaps: Mipmaps::Generate });
+    t.push(TextureData { width: 128, height: 128, format: TexFormat::Indexed8 { palette: pal }, pixels: px, mipmaps: Mipmaps::Generate, key: None });
     // 2: bricks, 128 x 64 RGB565 (16-bit, not square)
     let mut px = Vec::with_capacity(128 * 64 * 2);
     for y in 0..64u32 {
@@ -207,7 +207,7 @@ fn textures() -> Vec<TextureData> {
             px.extend_from_slice(&v.to_le_bytes());
         }
     }
-    t.push(TextureData { width: 128, height: 64, format: TexFormat::Rgb565, pixels: px, mipmaps: Mipmaps::None });
+    t.push(TextureData { width: 128, height: 64, format: TexFormat::Rgb565, pixels: px, mipmaps: Mipmaps::None, key: None });
     // 3: tree, 64 x 128 paletted; index 0 = magenta (the chroma key)
     let pal = palette(|i| if i == 0 { (255, 0, 255) } else if i < 128 { (20 + i / 4, 60 + i, 20) } else { (90 + (i - 128) / 3, 60 + (i - 128) / 4, 30) });
     let mut px = vec![0u8; 64 * 128];
@@ -218,7 +218,7 @@ fn textures() -> Vec<TextureData> {
             px[(y * 64 + x) as usize] = if crown { 1 + (rng.next() % 126) as u8 } else if trunk { 128 + (rng.next() % 100) as u8 } else { 0 };
         }
     }
-    t.push(TextureData { width: 64, height: 128, format: TexFormat::Indexed8 { palette: pal }, pixels: px, mipmaps: Mipmaps::Generate });
+    t.push(TextureData { width: 64, height: 128, format: TexFormat::Indexed8 { palette: pal }, pixels: px, mipmaps: Mipmaps::Generate, key: None });
     // 4: glass, 64 x 64 ARGB4444 with alpha varying
     let mut px = Vec::with_capacity(64 * 64 * 2);
     for y in 0..64u32 {
@@ -228,7 +228,7 @@ fn textures() -> Vec<TextureData> {
             px.extend_from_slice(&((a << 12 | r << 8 | g << 4 | b) as u16).to_le_bytes());
         }
     }
-    t.push(TextureData { width: 64, height: 64, format: TexFormat::Argb4444, pixels: px, mipmaps: Mipmaps::None });
+    t.push(TextureData { width: 64, height: 64, format: TexFormat::Argb4444, pixels: px, mipmaps: Mipmaps::None, key: None });
     // 5: environment map, 128 x 128 RGB565: sky above, ground below, a sun
     let mut px = Vec::with_capacity(128 * 128 * 2);
     for y in 0..128i32 {
@@ -237,7 +237,7 @@ fn textures() -> Vec<TextureData> {
             px.extend_from_slice(&((r << 11 | g << 5 | b) as u16).to_le_bytes());
         }
     }
-    t.push(TextureData { width: 128, height: 128, format: TexFormat::Rgb565, pixels: px, mipmaps: Mipmaps::Generate });
+    t.push(TextureData { width: 128, height: 128, format: TexFormat::Rgb565, pixels: px, mipmaps: Mipmaps::Generate, key: None });
     // 6: clouds, 256 x 128 intensity
     let px: Vec<u8> = (0..256 * 128)
         .map(|i| {
@@ -246,7 +246,7 @@ fn textures() -> Vec<TextureData> {
             (170.0 + c * 40.0).clamp(0.0, 255.0) as u8
         })
         .collect();
-    t.push(TextureData { width: 256, height: 128, format: TexFormat::Intensity8, pixels: px, mipmaps: Mipmaps::Generate });
+    t.push(TextureData { width: 256, height: 128, format: TexFormat::Intensity8, pixels: px, mipmaps: Mipmaps::Generate, key: None });
     // 7: soft spot, 32 x 32 alpha (shadows, glows)
     let px: Vec<u8> = (0..32 * 32)
         .map(|i| {
@@ -254,7 +254,7 @@ fn textures() -> Vec<TextureData> {
             ((1.0 - (x * x + y * y).sqrt() / 16.0).clamp(0.0, 1.0) * 255.0) as u8
         })
         .collect();
-    t.push(TextureData { width: 32, height: 32, format: TexFormat::Alpha8, pixels: px, mipmaps: Mipmaps::None });
+    t.push(TextureData { width: 32, height: 32, format: TexFormat::Alpha8, pixels: px, mipmaps: Mipmaps::None, key: None });
     // 8: fence, 64 x 64 ARGB1555 (1-bit alpha), blended
     let mut px = Vec::with_capacity(64 * 64 * 2);
     for y in 0..64u32 {
@@ -264,7 +264,7 @@ fn textures() -> Vec<TextureData> {
             px.extend_from_slice(&v.to_le_bytes());
         }
     }
-    t.push(TextureData { width: 64, height: 64, format: TexFormat::Argb1555, pixels: px, mipmaps: Mipmaps::None });
+    t.push(TextureData { width: 64, height: 64, format: TexFormat::Argb1555, pixels: px, mipmaps: Mipmaps::None, key: None });
     // 9..=16: flag animation, 8 frames of 64 x 32 paletted stripes waving, a bar showing the
     // frame number; frame 3 is 32 x 16 (resampled into the frames' array)
     for k in 0..FLAG_FRAMES {
@@ -285,7 +285,7 @@ fn textures() -> Vec<TextureData> {
                 px[(y * w + x) as usize] = if bar { 3 } else if fy < 0.33 { 1 } else if fy < 0.66 { 0 } else { 2 };
             }
         }
-        t.push(TextureData { width: w, height: h, format: TexFormat::Indexed8 { palette: pal }, pixels: px, mipmaps: Mipmaps::None });
+        t.push(TextureData { width: w, height: h, format: TexFormat::Indexed8 { palette: pal }, pixels: px, mipmaps: Mipmaps::None, key: None });
     }
     // 17..=19: the env map with other tints (the env phase cycles through 5, 17, 18, 19)
     for tint in [(1.0f32, 0.6f32, 0.4f32), (0.5, 1.0, 0.5), (1.0, 0.9, 0.3)] {
@@ -298,7 +298,7 @@ fn textures() -> Vec<TextureData> {
                 ((r.min(31) << 11 | g.min(63) << 5 | b.min(31)) as u16).to_le_bytes()
             })
             .collect();
-        t.push(TextureData { width: 128, height: 128, format: TexFormat::Rgb565, pixels: px, mipmaps: Mipmaps::Generate });
+        t.push(TextureData { width: 128, height: 128, format: TexFormat::Rgb565, pixels: px, mipmaps: Mipmaps::Generate, key: None });
     }
     // 20: the sky, 256 x 256 RGB565 like the game's: clouds tiling in s, darker blue up top
     let mut px = Vec::with_capacity(256 * 256 * 2);
@@ -311,7 +311,7 @@ fn textures() -> Vec<TextureData> {
             px.extend_from_slice(&(((r.min(31.0) as u32) << 11 | (g.min(63.0) as u32) << 5 | b.min(31.0) as u32) as u16).to_le_bytes());
         }
     }
-    t.push(TextureData { width: 256, height: 256, format: TexFormat::Rgb565, pixels: px, mipmaps: Mipmaps::None });
+    t.push(TextureData { width: 256, height: 256, format: TexFormat::Rgb565, pixels: px, mipmaps: Mipmaps::None, key: None });
     // 21: multiply spot, 32 x 32 intensity: 64 (halves what is under it) in the middle,
     // 128 (no change under 2 x src x dst) at the rim
     let px: Vec<u8> = (0..32 * 32)
@@ -320,7 +320,7 @@ fn textures() -> Vec<TextureData> {
             (128.0 - 64.0 * (1.0 - (x * x + y * y).sqrt() / 16.0).clamp(0.0, 1.0)) as u8
         })
         .collect();
-    t.push(TextureData { width: 32, height: 32, format: TexFormat::Intensity8, pixels: px, mipmaps: Mipmaps::None });
+    t.push(TextureData { width: 32, height: 32, format: TexFormat::Intensity8, pixels: px, mipmaps: Mipmaps::None, key: None });
     t
 }
 

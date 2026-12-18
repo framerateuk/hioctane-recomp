@@ -330,7 +330,7 @@ impl<'a> Builder<'a> {
                 textures::TexFormat::Argb4444 => TexFormat::Argb4444,
             };
             let idx = self.scene.textures.len() as u32;
-            self.scene.textures.push(TextureData { width: t.width, height: t.height, format, pixels: t.pixels, mipmaps: Mipmaps::None });
+            self.scene.textures.push(TextureData { width: t.width, height: t.height, format, pixels: t.pixels, mipmaps: Mipmaps::None, key: Some(rec.chroma) });
             self.extra.tex_of_record.insert(rec.id, idx);
         }
     }
@@ -349,7 +349,7 @@ impl<'a> Builder<'a> {
         let pixels = m.glide.as_ref()?.tmu.ram.get(start..start + n)?.to_vec();
         self.extra.sky_hash = fnv(&pixels);
         let idx = self.scene.textures.len() as u32;
-        self.scene.textures.push(TextureData { width: w, height: h, format: TexFormat::Rgb565, pixels, mipmaps: Mipmaps::None });
+        self.scene.textures.push(TextureData { width: w, height: h, format: TexFormat::Rgb565, pixels, mipmaps: Mipmaps::None, key: None });
         Some(idx)
     }
 
@@ -1835,6 +1835,7 @@ fn triangle(m: &mut Machine, _f: &mut HookFrame, tramp: u32) -> HookResult {
             ps.mode_bad += 1;
             bad.push(format!("mode {} != the game's {mode}", x.mat_mode[p.material as usize]));
         }
+        let mut drawn_tex: Option<u32> = None;
         if mode != 2 {
             // the texture the game draws ([aa5c0]) against the scene's frame
             let game = rd32(l(POLY_TEXTURE));
@@ -1854,6 +1855,7 @@ fn triangle(m: &mut Machine, _f: &mut HookFrame, tramp: u32) -> HookResult {
                 }
                 None => mat.texture,
             };
+            drawn_tex = got;
             if want.is_none() || got != want {
                 ps.texture_bad += 1;
                 bad.push(format!("texture {got:?} != the game's record {game} (texture {want:?})"));
@@ -1868,7 +1870,11 @@ fn triangle(m: &mut Machine, _f: &mut HookFrame, tramp: u32) -> HookResult {
         // chroma key and blending
         let (key, blend) = match mat.transparency {
             Transparency::Opaque => (None, (GR_BLEND_ONE, GR_BLEND_ZERO)),
-            Transparency::ChromaKey { key } => (Some(key), (GR_BLEND_ONE, GR_BLEND_ZERO)),
+            // the drawn frame's own key when it has one (as the renderer keys it)
+            Transparency::ChromaKey { key } => {
+                let own = drawn_tex.and_then(|t| b.scene.textures.get(t as usize)).and_then(|t| t.key);
+                (Some(own.map_or(key, |k| k & 0xff_ffff)), (GR_BLEND_ONE, GR_BLEND_ZERO))
+            }
             Transparency::Blended(bl) => (None, (glide_factor(bl.src), glide_factor(bl.dst))),
         };
         if (st.chromakey != 0) != key.is_some() || key.is_some_and(|k| k != st.chromakey_value & 0xff_ffff) {

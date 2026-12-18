@@ -461,7 +461,13 @@ impl TexturePacker {
     }
 
     /// A new layer in group `g` (remembered as the variant when there is none yet).
+    /// A keyed material's key for texture `t`: the texture's own key when it has one.
+    fn key_for(scene: &SceneData, t: u32, key: Option<u32>) -> Option<u32> {
+        key.map(|k| scene.textures.get(t as usize).and_then(|x| x.key).map_or(k, |own| own & 0xff_ffff))
+    }
+
     fn add_in(&mut self, g: usize, scene: &SceneData, t: u32, key: Option<u32>) -> (u16, u32) {
+        let key = Self::key_for(scene, t, key);
         let shape = self.groups[g].0;
         let levels = prepare::texture_levels_as(&scene.textures[t as usize], key, shape.0, shape.1, shape.2);
         self.bytes += levels.iter().map(|l| l.2.len() * 4).sum::<usize>();
@@ -473,6 +479,8 @@ impl TexturePacker {
 
     /// The variant of texture `t` with its own shape (added if new).
     fn add(&mut self, scene: &SceneData, t: u32, key: Option<u32>) -> Option<(u16, u32)> {
+        let material_key = key;
+        let key = Self::key_for(scene, t, key);
         let tex = scene.textures.get(t as usize)?;
         if tex.width == 0 || tex.height == 0 {
             return None;
@@ -482,7 +490,7 @@ impl TexturePacker {
             return Some(*v);
         }
         let g = self.group_with_room(shape, 1);
-        Some(self.add_in(g, scene, t, key))
+        Some(self.add_in(g, scene, t, material_key))
     }
 
     /// The frames of an animation, all in one array (shaped as the first frame): the array
@@ -496,7 +504,7 @@ impl TexturePacker {
         let mut distinct: Vec<u32> = frames.to_vec();
         distinct.sort();
         distinct.dedup();
-        let existing: Vec<Option<(u16, u32)>> = distinct.iter().map(|&t| self.variants.get(&(t, key, shape.0, shape.1, shape.2)).copied()).collect();
+        let existing: Vec<Option<(u16, u32)>> = distinct.iter().map(|&t| self.variants.get(&(t, Self::key_for(scene, t, key), shape.0, shape.1, shape.2)).copied()).collect();
         let mut used: Vec<u16> = existing.iter().flatten().map(|v| v.0).collect();
         used.sort();
         used.dedup();

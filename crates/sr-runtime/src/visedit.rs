@@ -1129,7 +1129,7 @@ mod tests {
         let transform = Transform { basis: [0.0, 0.0, 1.0, 0.0, 1.0, 0.0, -1.0, 0.0, 0.0], origin: [8192.0, 10.0, -16384.0] };
         let scene = SceneData {
             // 2 x 1 texels 5:6:5: white, magenta
-            textures: vec![TextureData { width: 2, height: 1, format: TexFormat::Rgb565, pixels: vec![0xff, 0xff, 0x1f, 0xf8], mipmaps: Default::default() }],
+            textures: vec![TextureData { width: 2, height: 1, format: TexFormat::Rgb565, pixels: vec![0xff, 0xff, 0x1f, 0xf8], mipmaps: Default::default(), key: None }],
             materials: vec![Material::chroma_key(0, 0xff_ff00ff)],
             meshes: vec![mesh],
             statics: vec![Instance::new(0, transform)],
