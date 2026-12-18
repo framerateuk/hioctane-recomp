@@ -86,10 +86,21 @@ def main():
                 if t is not None and mem[t:t + len(b)] == b:
                     found[t] = (f"rally {a:x}", b)
             n_rally = len(found)
-            for a, (hx, text) in reached_sites(prog).items():
+            first = reached_sites(prog)
+            for a, (hx, text) in first.items():
                 if ENGINE.match(text) and a not in found:
                     found[a] = (text, bytes.fromhex(hx))
-            print(f"{name}: map {len(segs)} ranges; segment sites {n_rally} of Rally's + {len(found) - n_rally} more")
+            # the gap pass (code reached only through computed calls: four more copies of the polygon clipper),
+            # outside the library code the map covers (the HMI driver interface there loads its own FS)
+            n_first = len(found)
+            for a, (hx, text) in reached_sites(prog, gaps=True).items():
+                if a in first or a in found or not ENGINE.match(text):
+                    continue
+                if any(lo + d <= a < hi + d for lo, hi, d in segs):
+                    continue
+                found[a] = (f"{text} (computed call)", bytes.fromhex(hx))
+            print(f"{name}: map {len(segs)} ranges; segment sites {n_rally} of Rally's + {n_first - n_rally} reached"
+                  f" + {len(found) - n_first} reached only through computed calls")
             sites.append(f"pub const {name}_SITES: &[(u32, &[u8])] = &[")
             sites += [f"    ({a:#x}, &[{', '.join('0x%02x' % x for x in b)}]), // {why}" for a, (why, b) in sorted(found.items())]
             sites += ["];", ""]
