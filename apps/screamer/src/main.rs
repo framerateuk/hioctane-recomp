@@ -59,10 +59,10 @@ pub const SCREAMER2: bool = match option_env!("SR_GAME") {
 };
 
 /// What the Screamer 2 build needs beside the program.
-const SCREAMER2_NEEDS: &str = "Screamer 2 runs from your own copy of the game. Next to Screamer2Recomp.exe it needs:\n\n\
-    S2\\  the installed DOS game, with S2_3DFX.EXE from the community 3dfx patch\n\
-    disc\\  the game's CD image (.cue and .bin, .iso or .mds)\n\n\
-    See the README for how to set them up.";
+const SCREAMER2_NEEDS: &str = "Screamer 2 runs from your own copy of the game. Put one of these next to Screamer2Recomp.exe (or unzip this program into it):\n\n\
+    - GOG's Screamer 2 game folder, or\n\
+    - your Screamer 2 CD image (.cue and .bin, .iso or .mds) and a Screamer Rally CD image (it has the 3dfx program).\n\n\
+    See the README for the details.";
 
 struct Args {
     disc: Option<PathBuf>,
@@ -82,12 +82,14 @@ struct Args {
     aspect: Option<sr_render::Aspect>,
     /// `--vis-editor`: the visibility editor (`docs/05-visibility-editor.md`).
     vis_editor: bool,
+    /// Why Screamer 2 beside the program cannot run (the Screamer 2 build's message).
+    s2_problem: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut it = std::env::args().skip(1);
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
-    let mut a = Args { disc: None, folder: None, data: exe_dir.join("data"), exe: "START0\\STRT3FX.EXE".into(), level: Level::Info, seconds: None, dump: None, filter: None, keys: None, pad: None, input: None, fullscreen: false, aspect: None, vis_editor: false };
+    let mut a = Args { disc: None, folder: None, data: exe_dir.join("data"), exe: "START0\\STRT3FX.EXE".into(), level: Level::Info, seconds: None, dump: None, filter: None, keys: None, pad: None, input: None, fullscreen: false, aspect: None, vis_editor: false, s2_problem: None };
     while let Some(k) = it.next() {
         let mut val = || it.next().ok_or_else(|| format!("{k} needs a value"));
         match k.as_str() {
@@ -139,30 +141,116 @@ fn parse_args() -> Result<Args, String> {
             _ => return Err(format!("unknown argument {k}")),
         }
     }
-    if a.folder.is_none() && a.disc.is_none() {
-        screamer2_beside(&exe_dir, &mut a);
-    }
     Ok(a)
 }
 
-/// Screamer 2 set up next to the program, run when no game is named on the command line: the
-/// installed game in `S2\` (`S2_3DFX.EXE`, the 3dfx patch) and its CD image in `disc\`
-/// (`SCREAM2.cue` first, else the first .cue, .iso or .mds there).
+/// Screamer 2 next to the program, run when no game is named on the command line. Either an
+/// installed game (GOG's game folder, or one installed from the CD): in `S2\`, in the program's
+/// own folder (the program unzipped into GOG's folder) or in any folder beside it, with its CD
+/// image in `disc\`, beside the program or in the game's folder (GOG: `GAME.DAT`, a cue sheet).
+/// Or only the CD image: the game then runs from the CD as it would after a full installation.
+/// The 3dfx program `S2_3DFX.EXE` comes with GOG's release; otherwise it is taken from a file
+/// `S2_3DFX.EXE` beside the program or from a Screamer Rally CD image (Virgin's "Screamer 2
+/// Patch for 3D Cards" is on that CD in `\S2\`), checked by its SHA-256. A problem found is kept
+/// for the Screamer 2 build's message.
 fn screamer2_beside(exe_dir: &Path, a: &mut Args) {
     const EXE: &str = "S2_3DFX.EXE";
-    let folder = exe_dir.join("S2");
-    if !folder.join(EXE).is_file() {
+    let installed = |d: &Path| d.join("DATA").join("MAP1.DAT").is_file() && d.join("ANIMS").is_dir();
+    let mut dirs = vec![exe_dir.join("S2"), exe_dir.to_path_buf()];
+    let mut beside: Vec<PathBuf> = std::fs::read_dir(exe_dir).map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).filter(|p| p.is_dir()).collect()).unwrap_or_default();
+    beside.sort();
+    dirs.extend(beside);
+    let folder = dirs.into_iter().find(|d| installed(d));
+    match &folder {
+        Some(f) => log::write(Level::Info, format_args!("Screamer 2 installed in {}", f.display())),
+        None => log::write(Level::Info, format_args!("no installed Screamer 2 beside the program: looking for its CD image")),
+    }
+    let images = |dir: &Path, exts: &[&str]| -> Vec<PathBuf> {
+        let mut v: Vec<PathBuf> = std::fs::read_dir(dir).map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).collect()).unwrap_or_default();
+        v.retain(|p| p.is_file() && p.extension().is_some_and(|x| exts.iter().any(|k| x.eq_ignore_ascii_case(k))));
+        v.sort_by_key(|p| (!p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("SCREAM2.cue")), p.clone()));
+        v
+    };
+    let kinds = ["cue", "iso", "mds", "ins"];
+    let mut candidates = images(&exe_dir.join("disc"), &kinds);
+    candidates.extend(images(exe_dir, &kinds));
+    candidates.extend(images(exe_dir, &["dat"]));
+    if let Some(f) = folder.as_ref().filter(|f| f.as_path() != exe_dir) {
+        candidates.extend(images(f, &["cue", "iso", "mds", "ins", "dat"]));
+    }
+    // each image: a Screamer Rally CD (START0\STRT3FX.EXE) or the Screamer 2 CD (DATA\LOCAL.DAT)
+    let (mut s2_disc, mut rally_discs) = (None, Vec::new());
+    for path in candidates {
+        let Ok(disc) = sr_disc::Disc::open(&path) else { continue };
+        let Ok(fs) = disc.filesystem() else { continue };
+        let has = |p: &str| fs.lookup(p).ok().flatten().is_some();
+        if has("START0\\STRT3FX.EXE") {
+            log::write(Level::Info, format_args!("Screamer Rally CD image: {}", path.display()));
+            rally_discs.push(path);
+        } else if s2_disc.is_none() && has("DATA\\LOCAL.DAT") && has("ANIMS\\SCENE011.DAT") {
+            log::write(Level::Info, format_args!("Screamer 2 CD image: {}", path.display()));
+            s2_disc = Some(path);
+        }
+    }
+    // where the 3dfx program goes: the installed game's folder, or C:\SR of the program's own
+    // installation when the game runs from its CD
+    let exe_path = match &folder {
+        Some(f) => f.join(EXE),
+        None if s2_disc.is_some() => a.data.join("C").join("SR").join(EXE),
+        None => return,
+    };
+    if !exe_path.is_file() {
+        let loose = exe_dir.join(EXE);
+        let mut sources: Vec<(String, Result<Vec<u8>, String>)> = Vec::new();
+        if loose.is_file() {
+            sources.push((loose.display().to_string(), std::fs::read(&loose).map_err(|e| e.to_string()).and_then(|b| screamer2_known(&b).map(|_| b))));
+        }
+        for path in &rally_discs {
+            sources.push((format!("the Screamer Rally CD {}", path.display()), screamer2_patch_from(path)));
+        }
+        for (from, got) in sources {
+            match got {
+                Ok(bytes) => {
+                    let written = exe_path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(&exe_path, bytes));
+                    match written {
+                        Ok(()) => {
+                            log::write(Level::Info, format_args!("{EXE} taken from {from}"));
+                            break;
+                        }
+                        Err(e) => log::write(Level::Error, format_args!("cannot write {}: {e}", exe_path.display())),
+                    }
+                }
+                Err(e) => log::write(Level::Warn, format_args!("{from}: {e}")),
+            }
+        }
+    }
+    if !exe_path.is_file() {
+        a.s2_problem = Some(format!("The 3dfx program {EXE} is missing: GOG's release has it, and so does the Screamer Rally CD. Put a Screamer Rally CD image (or the file {EXE}) next to Screamer2Recomp.exe."));
         return;
     }
-    let discs = exe_dir.join("disc");
-    let mut images: Vec<PathBuf> = std::fs::read_dir(&discs)
-        .map(|d| d.filter_map(|e| e.ok().map(|e| e.path())).collect())
-        .unwrap_or_default();
-    images.retain(|p| p.extension().is_some_and(|x| ["cue", "iso", "mds"].iter().any(|k| x.eq_ignore_ascii_case(k))));
-    images.sort_by_key(|p| (!p.file_name().is_some_and(|n| n.eq_ignore_ascii_case("SCREAM2.cue")), p.clone()));
-    a.disc = images.into_iter().next();
-    a.folder = Some(folder);
+    if s2_disc.is_none() {
+        a.s2_problem = Some("No Screamer 2 CD image found (GOG's game folder has one: GAME.DAT with GAME.GOG).".into());
+        return;
+    }
+    a.disc = s2_disc;
+    a.folder = folder;
     a.exe = EXE.into();
+}
+
+/// The 3dfx program is the version the program knows.
+fn screamer2_known(bytes: &[u8]) -> Result<(), String> {
+    let hash = sr_disc::sha256::hex(&sr_disc::sha256::sha256(bytes));
+    sr_runtime::profile::find(&hash).map(|_| ()).ok_or_else(|| format!("S2_3DFX.EXE is a version this program does not know (sha256 {hash})"))
+}
+
+/// `S2\S2_3DFX.EXE` from a Screamer Rally CD image, if it is the version the program knows.
+fn screamer2_patch_from(path: &Path) -> Result<Vec<u8>, String> {
+    let disc = sr_disc::Disc::open(path).map_err(|e| e.to_string())?;
+    let fs = disc.filesystem().map_err(|e| e.to_string())?;
+    let entry = fs.lookup("S2\\S2_3DFX.EXE").map_err(|e| e.to_string())?.ok_or("no S2\\S2_3DFX.EXE on this CD")?;
+    let bytes = fs.read_file(&entry).map_err(|e| e.to_string())?;
+    screamer2_known(&bytes)?;
+    Ok(bytes)
 }
 
 /// The window's title: Screamer 2 when its program is run, else Rally.
@@ -306,7 +394,7 @@ fn main() -> ExitCode {
     if let Some(code) = launcher::run_as_launcher() {
         return code;
     }
-    let args = match parse_args() {
+    let mut args = match parse_args() {
         Ok(a) => a,
         Err(e) => {
             eprintln!("{e}");
@@ -316,6 +404,11 @@ fn main() -> ExitCode {
     };
     let logs = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("logs"))).unwrap_or_else(|| "logs".into());
     log::init(&logs.join("runtime.log"), args.level);
+    // no game named: Screamer 2 beside the program, if it is there
+    if args.folder.is_none() && args.disc.is_none() {
+        let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
+        screamer2_beside(&exe_dir, &mut args);
+    }
     // a panic aborts the process (no console in the Windows build): its message goes to the log first
     std::panic::set_hook(Box::new(|info| {
         log::write(Level::Error, format_args!("panic: {info}"));
@@ -331,19 +424,18 @@ fn main() -> ExitCode {
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
     let search = vec![exe_dir.clone(), std::env::current_dir().unwrap_or_default(), args.data.clone()];
     let read = settings.to_ini();
-    if SCREAMER2 && args.folder.is_some() && args.disc.is_none() {
-        log::write(Level::Error, format_args!("no CD image in {}", exe_dir.join("disc").display()));
-        log::flush();
-        firstrun::message_as("Screamer 2", &format!("No CD image found in the disc folder.\n\n{SCREAMER2_NEEDS}"), true);
-        return ExitCode::FAILURE;
-    }
     let (disc, cd) = if let Some(folder) = args.folder.clone() {
         log::write(Level::Info, format_args!("game folder: {} (CD: {})", folder.display(), args.disc.as_ref().map_or("none".into(), |d| d.display().to_string())));
         (folder, args.disc.clone())
+    } else if let (true, Some(image)) = (SCREAMER2 && args.exe == "S2_3DFX.EXE", args.disc.clone()) {
+        // Screamer 2 from its CD (the 3dfx program in C:\SR of the program's installation)
+        log::write(Level::Info, format_args!("game: Screamer 2 from its CD image {}", image.display()));
+        (image, None)
     } else if SCREAMER2 {
-        log::write(Level::Error, format_args!("no Screamer 2 game beside the program (S2\\S2_3DFX.EXE)"));
+        log::write(Level::Error, format_args!("no Screamer 2 game: {}", args.s2_problem.as_deref().unwrap_or("nothing found beside the program")));
         log::flush();
-        firstrun::message_as("Screamer 2", &format!("No Screamer 2 game found.\n\n{SCREAMER2_NEEDS}"), true);
+        let problem = args.s2_problem.clone().unwrap_or_else(|| "No Screamer 2 game found.".into());
+        firstrun::message_as("Screamer 2", &format!("{problem}\n\n{SCREAMER2_NEEDS}"), true);
         return ExitCode::FAILURE;
     } else {
         let Some(found) = firstrun::choose(&mut settings, args.disc.as_deref(), &mut firstrun::Windows::new(search)) else {

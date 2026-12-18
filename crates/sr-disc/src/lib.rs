@@ -109,10 +109,14 @@ pub struct Disc {
 }
 
 impl Disc {
-    /// Open a disc image: `.mds` / `.mdf`, `.cue` or `.iso`.
+    /// Open a disc image: `.mds` / `.mdf`, `.cue` or `.iso`; a cue sheet under another name
+    /// (GOG's `GAME.DAT` / `.ins`) is recognised by its text.
     pub fn open(path: impl AsRef<Path>) -> Result<Disc> {
         let path = path.as_ref();
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        let mut ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if !matches!(ext.as_str(), "mds" | "mdf" | "cue" | "iso") && looks_like_cue(path) {
+            ext = "cue".into();
+        }
         match ext.as_str() {
             "mds" | "mdf" => {
                 let mds_path = path.with_extension("mds");
@@ -256,6 +260,17 @@ impl Disc {
 }
 
 /// Convert an LBA to the MSF address used by MSCDEX/Red Book (with the 2-second lead-in).
+/// A small text file with FILE and TRACK lines: a cue sheet.
+fn looks_like_cue(path: &Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() && m.len() <= 64 * 1024 => {}
+        _ => return false,
+    }
+    let Ok(text) = std::fs::read_to_string(path) else { return false };
+    let words = |w: &str| text.lines().any(|l| l.trim_start().to_ascii_uppercase().starts_with(w));
+    words("FILE ") && words("TRACK ")
+}
+
 pub fn lba_to_msf(lba: u32) -> (u8, u8, u8) {
     let a = lba + 150;
     ((a / (60 * 75)) as u8, ((a / 75) % 60) as u8, (a % 75) as u8)

@@ -527,8 +527,18 @@ pub fn boot(mut cfg: Config) -> Result<u32, String> {
         let disc: &'static Disc = Box::leak(Box::new(Disc::open(&cfg.disc).map_err(|e| format!("{}: {e}", cfg.disc.display()))?));
         let vfs = Vfs::new(disc, cfg.c_root.clone())?;
         let iso = vfs.iso.as_ref().ok_or("no data track")?;
-        let entry = iso.lookup(&cfg.exe).map_err(|e| e.to_string())?.ok_or_else(|| format!("{} not found on the disc", cfg.exe))?;
-        let exe = iso.read_file(&entry).map_err(|e| e.to_string())?;
+        let exe = match iso.lookup(&cfg.exe).map_err(|e| e.to_string())? {
+            Some(entry) => iso.read_file(&entry).map_err(|e| e.to_string())?,
+            // not on the CD: the program added to the installation (C:\SR on the host, as
+            // Screamer 2's 3dfx program run from its CD)
+            None => {
+                let name = cfg.exe.rsplit(['\\', '/']).next().unwrap_or(&cfg.exe).to_string();
+                let host = cfg.c_root.join("SR").join(&name);
+                let exe = std::fs::read(&host).map_err(|_| format!("{} not found on the disc or in {}", cfg.exe, host.display()))?;
+                cfg.exe = name;
+                exe
+            }
+        };
         (Some(disc), vfs, exe)
     };
     let hash = sr_disc::sha256::hex(&sr_disc::sha256::sha256(&exe));
