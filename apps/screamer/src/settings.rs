@@ -256,7 +256,7 @@ impl Settings {
             InputMode::Controller => "controller",
         };
         let pct = |x: f32| (x * 100.0).round() as i32;
-        format!(
+        let ini = format!(
             "; Screamer Rally settings. Edit while the game is not running.\n\
              \n\
              [game]\n\
@@ -412,7 +412,8 @@ impl Settings {
             p.pedal_curve,
             on_off(p.compensate_game_dead_zone),
             self.crt_ini(true),
-        )
+        );
+        if crate::SCREAMER2 { screamer2_header(&ini) } else { ini }
     }
 
     /// Settings written by the previous version with its default controller layout (Y / X
@@ -695,6 +696,17 @@ impl Settings {
             }
         }
     }
+}
+
+/// The settings file's opening lines for the Screamer 2 build: its name, and the game's place
+/// (`S2\\` and `disc\\` beside the program; `path` is not used).
+fn screamer2_header(ini: &str) -> String {
+    let Some(at) = ini.find("path = ") else { return ini.to_string() };
+    let head = "; Screamer 2 settings. Edit while the game is not running.\n\
+                \n\
+                [game]\n\
+                ; not used: the game is S2\\ (the installed game, with S2_3DFX.EXE) and disc\\ (its CD image) beside the program\n";
+    format!("{head}{}", &ini[at..])
 }
 
 #[cfg(test)]

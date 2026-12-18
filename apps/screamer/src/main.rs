@@ -51,6 +51,19 @@ pub fn session_native_renderer(native: bool) -> bool {
     native || sr_runtime::visedit::tool_mode()
 }
 
+/// The Screamer 2 build (built with SR_GAME=screamer2): it runs Screamer 2 from `S2\` and `disc\`
+/// beside the program and never shows Rally's first-run window, logo or names.
+pub const SCREAMER2: bool = match option_env!("SR_GAME") {
+    Some(v) => matches!(v.as_bytes(), b"screamer2"),
+    None => false,
+};
+
+/// What the Screamer 2 build needs beside the program.
+const SCREAMER2_NEEDS: &str = "Screamer 2 runs from your own copy of the game. Next to Screamer2Recomp.exe it needs:\n\n\
+    S2\\  the installed DOS game, with S2_3DFX.EXE from the community 3dfx patch\n\
+    disc\\  the game's CD image (.cue and .bin, .iso or .mds)\n\n\
+    See the README for how to set them up.";
+
 struct Args {
     disc: Option<PathBuf>,
     /// `--folder`: an installed game of the same engine run directly (Screamer 2), no first-run check;
@@ -155,7 +168,7 @@ fn screamer2_beside(exe_dir: &Path, a: &mut Args) {
 /// The window's title: Screamer 2 when its program is run, else Rally.
 fn game_title(exe: &str) -> &'static str {
     let name = exe.rsplit(['\\', '/']).next().unwrap_or(exe);
-    if name.len() >= 2 && name[..2].eq_ignore_ascii_case("S2") { "Screamer 2" } else { "Screamer Rally" }
+    if SCREAMER2 || (name.len() >= 2 && name[..2].eq_ignore_ascii_case("S2")) { "Screamer 2" } else { "Screamer Rally" }
 }
 
 /// Create the files the original installer and SETUP program would have written.
@@ -318,9 +331,20 @@ fn main() -> ExitCode {
     let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
     let search = vec![exe_dir.clone(), std::env::current_dir().unwrap_or_default(), args.data.clone()];
     let read = settings.to_ini();
+    if SCREAMER2 && args.folder.is_some() && args.disc.is_none() {
+        log::write(Level::Error, format_args!("no CD image in {}", exe_dir.join("disc").display()));
+        log::flush();
+        firstrun::message_as("Screamer 2", &format!("No CD image found in the disc folder.\n\n{SCREAMER2_NEEDS}"), true);
+        return ExitCode::FAILURE;
+    }
     let (disc, cd) = if let Some(folder) = args.folder.clone() {
         log::write(Level::Info, format_args!("game folder: {} (CD: {})", folder.display(), args.disc.as_ref().map_or("none".into(), |d| d.display().to_string())));
         (folder, args.disc.clone())
+    } else if SCREAMER2 {
+        log::write(Level::Error, format_args!("no Screamer 2 game beside the program (S2\\S2_3DFX.EXE)"));
+        log::flush();
+        firstrun::message_as("Screamer 2", &format!("No Screamer 2 game found.\n\n{SCREAMER2_NEEDS}"), true);
+        return ExitCode::FAILURE;
     } else {
         let Some(found) = firstrun::choose(&mut settings, args.disc.as_deref(), &mut firstrun::Windows::new(search)) else {
             log::write(Level::Info, format_args!("no game: nothing to run"));

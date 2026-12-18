@@ -28,7 +28,12 @@ fn wide(s: &str) -> Vec<u16> {
 
 /// Show a message box (the program has no console in release builds).
 pub fn message(text: &str, error: bool) {
-    let (t, c) = (wide(text), wide("Screamer Rally"));
+    message_as(if crate::SCREAMER2 { "Screamer 2" } else { "Screamer Rally" }, text, error);
+}
+
+/// A message box with its own caption.
+pub fn message_as(caption: &str, text: &str, error: bool) {
+    let (t, c) = (wide(text), wide(caption));
     unsafe { MessageBoxW(std::ptr::null_mut(), t.as_ptr(), c.as_ptr(), MB_OK | if error { MB_ICONERROR } else { MB_ICONINFORMATION }) };
 }
 
