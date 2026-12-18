@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Map Screamer Rally's 3dfx program (STRT3FX.EXE) onto Screamer 2's (S2_3DFX.EXE), address by address.
 
-    python3 -I addrmap.py STRT3FX.EXE S2_3DFX.EXE [--rust out.rs] [--check addresses.txt]
+    python3 -I addrmap.py STRT3FX.EXE S2_3DFX.EXE [--rust out.rs] [--check addresses.txt] [--no-manual]
 
 Both are Watcom / DOS/4GW LE programs built from largely the same engine. ScreamerRally-Recomp knows Rally's program
 by its link-time addresses; given this map, the same knowledge applies to Screamer 2's wherever the code is the same.
@@ -145,13 +145,16 @@ def main():
         rust = args[args.index("--rust") + 1]
     if "--check" in args:
         check = args[args.index("--check") + 1]
+    # --no-manual: leave out the hand-checked Rally -> Screamer 2 ranges (for other pairs of programs)
+    manual = [] if "--no-manual" in args else MANUAL
+    args = [a for a in args if a != "--no-manual"]
     rimg, simg = load(args[0]), load(args[1])
     R, S = masked(rimg), masked(simg)
     cpairs = code_map(R, S, rimg, simg)
     csegs = segments(cpairs, W)
-    for lo, hi, d in MANUAL:
+    for lo, hi, d in manual:
         assert not any(a < hi and lo < b for a, b, _ in csegs), f"manual range {lo:#x} overlaps a found one"
-    csegs = sorted([list(c) for c in csegs] + [list(c) for c in MANUAL])
+    csegs = sorted([list(c) for c in csegs] + [list(c) for c in manual])
     covered = sum(hi - lo for lo, hi, _ in csegs)
     rsize = sum(o["vsize"] for o in rimg.objects if o["flags"] & 0x4)
     print(f"code: {len(cpairs)} anchor pairs, {len(csegs)} segments, {covered:#x} of {rsize:#x} bytes "

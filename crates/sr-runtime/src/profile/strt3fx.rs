@@ -6,7 +6,10 @@ use crate::cpu::HookFrame;
 use crate::hooks::HookResult;
 use crate::mem::{self, FLAT_DS};
 
-pub fn install(m: &mut Machine) -> Result<(), String> {
+/// The library code every program of the engine shares byte for byte (also Screamer 2's software programs,
+/// `s2_soft`): the Watcom C start-up, the HMI SOS timer and digital sound libraries, the gameport joystick
+/// routine; and the diagnostic observers.
+pub fn install_library(m: &mut Machine) -> Result<(), String> {
     // Watcom cstart, DOS/4GW branch: extender detection, PSP / environment / command line.
     //   bf2c8: mov dx,78h / mov ax,0FF00h / int 21h ...   up to bf3b3
     m.install_hook(
@@ -15,9 +18,6 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
         &[0x66, 0xba, 0x78, 0x00, 0x66, 0xb8, 0x00, 0xff, 0xcd, 0x21],
         cstart_dos4g,
     )?;
-    // Glide 2.x imports: 130 lazy-binding thunks (`call 0xdfd8c`) at ee92c, names at eebb8.
-    // Binding them directly replaces the DOS/4GW DLL loader and glide2x.ovl.
-    crate::glide::bind_imports(m, 0xee92c, 0xeebb8, 130, 0xdfd8c)?;
 
     // HMI SOS timer service (c0f81..c15a3).
     use crate::hmi;
@@ -32,6 +32,38 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
     // HMI SOS digital audio API (d6c89..d8a4b) and card detection (d9cf9..), on the
     // native mixer. The MIDI side stays unused (music card 0 in SETUP.CFG; music is CD).
     crate::sos_digi::install(m)?;
+
+    // Gameport joystick (50437..504e0): replaced by the virtual joystick, see joystick.rs.
+    use crate::joystick;
+    if std::env::var_os("SR_NO_JOYSTICK").is_none() {
+        m.install_hook("joystick axis present", 0x50437, &[0x57, 0x51, 0x53, 0x8b, 0xda], joystick::axis_present)?;
+        m.install_hook("joystick buttons", 0x50474, &[0x52, 0x8b, 0xd0, 0x33, 0xc0], joystick::read_buttons)?;
+        m.install_hook("joystick axis", 0x50482, &[0x51, 0x57, 0x53, 0x52, 0x8b, 0xda], joystick::read_axis)?;
+    }
+
+    // diagnostics: SR_OBSERVE="link,link,..." logs registers and stack at those addresses
+    if let Ok(list) = std::env::var("SR_OBSERVE") {
+        for a in list.split(',').filter_map(|a| u32::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()) {
+            if let Err(e) = m.install_observer("observer", a, crate::observe_generic) {
+                crate::warn!("{e}");
+            }
+        }
+    }
+    if std::env::var_os("SR_OBSERVE_HMI").is_some() {
+        for &a in hmi::ENTRY_POINTS {
+            if let Err(e) = m.install_observer("hmi observer", a, hmi::observe) {
+                crate::warn!("{e}");
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn install(m: &mut Machine) -> Result<(), String> {
+    install_library(m)?;
+    // Glide 2.x imports: 130 lazy-binding thunks (`call 0xdfd8c`) at ee92c, names at eebb8.
+    // Binding them directly replaces the DOS/4GW DLL loader and glide2x.ovl.
+    crate::glide::bind_imports(m, 0xee92c, 0xeebb8, 130, 0xdfd8c)?;
     { let r = crate::widescreen::install(m); m.soft("widescreen::install", r)?; }
     { let r = crate::ui2d::install(m); m.soft("ui2d::install", r)?; }
     if m.core_only {
@@ -67,31 +99,8 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
         m.install_observer("tick wait (guest thread)", 0x504dc, tick_wait)?;
     }
 
-    // Gameport joystick (50437..504e0): replaced by the virtual joystick, see joystick.rs.
-    use crate::joystick;
-    if std::env::var_os("SR_NO_JOYSTICK").is_none() {
-        m.install_hook("joystick axis present", 0x50437, &[0x57, 0x51, 0x53, 0x8b, 0xda], joystick::axis_present)?;
-        m.install_hook("joystick buttons", 0x50474, &[0x52, 0x8b, 0xd0, 0x33, 0xc0], joystick::read_buttons)?;
-        m.install_hook("joystick axis", 0x50482, &[0x51, 0x57, 0x53, 0x52, 0x8b, 0xda], joystick::read_axis)?;
-    }
-
     if std::env::var_os("SR_OBSERVE_INPUT").is_some() {
-        m.install_observer("input mapper", 0x3a2e0, joystick::observe_mapper)?;
-    }
-    // diagnostics: SR_OBSERVE="link,link,..." logs registers and stack at those addresses
-    if let Ok(list) = std::env::var("SR_OBSERVE") {
-        for a in list.split(',').filter_map(|a| u32::from_str_radix(a.trim().trim_start_matches("0x"), 16).ok()) {
-            if let Err(e) = m.install_observer("observer", a, crate::observe_generic) {
-                crate::warn!("{e}");
-            }
-        }
-    }
-    if std::env::var_os("SR_OBSERVE_HMI").is_some() {
-        for &a in hmi::ENTRY_POINTS {
-            if let Err(e) = m.install_observer("hmi observer", a, hmi::observe) {
-                crate::warn!("{e}");
-            }
-        }
+        m.install_observer("input mapper", 0x3a2e0, crate::joystick::observe_mapper)?;
     }
 
     // Instructions addressing game tables through emulated selectors whose base is not zero

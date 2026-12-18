@@ -326,6 +326,11 @@ pub fn int21(m: &mut Machine, c: &mut CONTEXT) -> Result<(), String> {
                 }
             };
             let dst = host_buf(m, buf, n as u32)?;
+            // a buffer the runtime cannot write would fault inside the trap handler, which ends
+            // the process without a word (Wine cannot dispatch it): say where instead
+            if n > 0 && !mem::readable(dst, n as u32) {
+                return Err(format!("DOS read of {n:#x} bytes (handle {h}) into memory that is not there: {buf:#x} (host {dst:#x})"));
+            }
             unsafe { mem::slice_mut(dst, n as u32).copy_from_slice(&tmp[..n]) };
             // SR_IOLOG=FILE (diagnostics): every read with the file, position and a checksum
             if let Some(log) = io_log() {

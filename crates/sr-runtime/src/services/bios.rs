@@ -12,6 +12,7 @@ pub fn int10(m: &mut Machine, c: &mut CONTEXT) -> Result<(), String> {
         0x00 => {
             crate::info!("BIOS: set video mode {:02x}h", c.al());
             m.video_mode = c.al() & 0x7f;
+            crate::vga::set_bios_mode(c.al());
         }
         0x02 | 0x01 | 0x05 | 0x06 | 0x07 | 0x09 | 0x0b | 0x10 | 0x11 => {}
         0x03 => {
@@ -34,8 +35,16 @@ pub fn int10(m: &mut Machine, c: &mut CONTEXT) -> Result<(), String> {
             c.set_bx(0x0008); // VGA with analog color display
         }
         0x4f => {
-            crate::debug!("VESA function {:04x}h not supported", c.ax());
-            c.set_ax(0x0100);
+            // protected mode: ES:EDI is a flat buffer (4F00h / 4F01h; the real-mode address handed
+            // back for the mode list is the buffer's own, when it is in DOS memory)
+            let linear = m.sel.base(crate::sel::Seg::Es).wrapping_add(c.Edi);
+            let buf = if linear < 0x10000 { m.lowmem.translate(linear) } else { Some(linear) }
+                .map(|host| (host, (linear >> 4) as u16, (linear & 0xf) as u16));
+            let (mut bx, mut dx) = (c.bx(), c.dx());
+            let ax = crate::vga::vesa(c.ax(), &mut bx, c.cx(), &mut dx, buf);
+            c.set_ax(ax);
+            c.set_bx(bx);
+            c.set_dx(dx);
         }
         _ => crate::warn!("int 10h function {:02x}h not implemented ({})", c.ah(), c.dump()),
     }

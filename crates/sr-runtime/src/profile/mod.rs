@@ -5,6 +5,7 @@
 //! address before patching, so a wrong profile can never patch the wrong code.
 
 mod s2_3dfx;
+mod s2_soft;
 mod strt3fx;
 
 use crate::Machine;
@@ -35,6 +36,28 @@ pub static PROFILES: &[Profile] = &[
         name: "Screamer 2, 3dfx Glide patch (S2_3DFX.EXE)",
         sha256: "e6c24c84650938f2baee5f4b571baa45bb09a93ba12dd24e3e1d2cefd9b6f3ec",
         install: s2_3dfx::install,
+    },
+    Profile {
+        // Screamer 2's software programs (the game draws its own pixels; `crate::vga`), from the CD
+        name: "Screamer 2 CD, software, low resolution (STARTL.EXE)",
+        sha256: "2aea9cddc9f4e0acf25e18fb18929c2f43392a38b40ea2fa3592c9a1126674eb",
+        install: s2_soft::install_cd_startl,
+    },
+    Profile {
+        name: "Screamer 2 CD, software, high resolution (STARTH.EXE)",
+        sha256: "3e61526a54e5a507c010e5ab5c59e77599cc60d8959fa49cdf9892b09daf8e38",
+        install: s2_soft::install_cd_starth,
+    },
+    Profile {
+        // GOG's release has a later build of both
+        name: "Screamer 2 GOG, software, low resolution (STARTL.EXE)",
+        sha256: "78a78edbc92196647d6bb3980bf842d42e68a25405fb78098072958d60e66f0a",
+        install: s2_soft::install_gog_startl,
+    },
+    Profile {
+        name: "Screamer 2 GOG, software, high resolution (STARTH.EXE)",
+        sha256: "91a49f26c7b5a26bc84552126ed337dfa733b81c61ec4ad4195d205809a2f400",
+        install: s2_soft::install_gog_starth,
     },
 ];
 

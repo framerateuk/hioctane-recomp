@@ -45,6 +45,7 @@ pub mod trap;
 pub mod ui2d;
 pub mod unlock;
 pub mod vfs;
+pub mod vga;
 pub mod view;
 pub mod visedit;
 pub mod visibility;
@@ -214,7 +215,12 @@ impl Machine {
 
     pub fn io_write(&mut self, port: u16, width: u32, v: u32) {
         self.stats.port_writes += 1;
-        self.ports.write(port, width, v)
+        self.ports.write(port, width, v);
+        // a DAC entry completed: the VGA presenter's palette
+        if port == 0x3c9 && self.ports.vga.write_comp == 0 {
+            let i = self.ports.vga.write_index.wrapping_sub(1);
+            crate::vga::dac_entry(i, self.ports.vga.dac[i as usize]);
+        }
     }
 
     /// Selector for a real-mode segment (DPMI 0002h semantics: one per segment).
@@ -227,6 +233,10 @@ impl Machine {
     /// mapped; nothing is exposed yet.
     pub fn map_physical(&mut self, phys: u32, size: u32) -> Option<u32> {
         crate::debug!("physical mapping request {phys:#x}+{size:#x}");
+        // the VGA window, where it really is (`vga`)
+        if crate::vga::enabled() && phys >= crate::vga::REGION.0 && phys.checked_add(size).is_some_and(|e| e <= crate::vga::REGION.1) {
+            return Some(phys);
+        }
         None
     }
 }
@@ -653,7 +663,13 @@ pub fn boot(mut cfg: Config) -> Result<u32, String> {
             // freeze it inside a lock (the log, a mixer) that the report then waits for.
             STOP_REQUESTED.store(true, std::sync::atomic::Ordering::Relaxed);
             std::thread::sleep(std::time::Duration::from_secs(3));
-            // no frame for 3 s (hung or not rendering): end without the report
+            // no frame for 3 s (hung or not rendering): end without the report, but with the
+            // sampler's (SR_SAMPLE: where the guest was)
+            crate::warn!("run time limit: no frame for 3 s");
+            if let Some(m) = try_machine() {
+                sampler::report(m);
+            }
+            log::flush();
             terminate(0);
         });
     }

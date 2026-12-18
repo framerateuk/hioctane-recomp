@@ -52,6 +52,14 @@ pub fn run_as_launcher() -> Option<ExitCode> {
             CloseHandle(pi.hThread);
             CloseHandle(pi.hProcess);
         }
+        // VGA video memory (A0000h-BFFFFh) at its true linear address, for the programs that draw
+        // their own pixels (`sr_runtime::vga`); the runtime commits the graphics window in it.
+        {
+            let (lo, hi) = sr_runtime::vga::REGION;
+            if VirtualAllocEx(pi.hProcess, lo as usize as *const _, (hi - lo) as usize, MEM_RESERVE, PAGE_READWRITE).is_null() {
+                eprintln!("note: video memory region {lo:#x}-{hi:#x} not available: {}", std::io::Error::last_os_error());
+            }
+        }
         // Deterministic mode (diagnostics): keep the guest allocation arena free; the
         // runtime replaces this placeholder with its own write-watched reservation.
         if std::env::var_os("SR_DETERMINISTIC").is_some() {

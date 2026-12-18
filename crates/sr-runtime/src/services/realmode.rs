@@ -37,6 +37,24 @@ pub fn call(m: &mut Machine, func: u16, int: u8, s: u32) -> Result<(), String> {
         0x2f => {
             crate::warn!("real-mode int 2Fh {ax:04x}h not implemented");
         }
+        0x10 if ax >> 8 == 0x4f => {
+            // VESA: ES:DI is a real-mode buffer
+            let (edi, edx) = unsafe { (mem::rd32(s + rm::EDI), mem::rd32(s + rm::EDX)) };
+            let linear = (es as u32) * 16 + (edi & 0xffff);
+            let buf = m.lowmem.translate(linear).map(|host| (host, es, edi as u16));
+            let (mut bx, mut dx) = (ebx as u16, edx as u16);
+            let r = crate::vga::vesa(ax, &mut bx, ecx as u16, &mut dx, buf);
+            crate::debug!("real-mode VESA {ax:04x}h bx={:04x} cx={:04x} -> {r:04x}", ebx as u16, ecx as u16);
+            unsafe {
+                mem::wr16(s + rm::EAX, r);
+                mem::wr16(s + rm::EBX, bx);
+                mem::wr16(s + rm::EDX, dx);
+            }
+        }
+        0x10 if ax >> 8 == 0x00 => {
+            m.video_mode = ax as u8 & 0x7f;
+            crate::vga::set_bios_mode(ax as u8);
+        }
         _ => {
             crate::warn!("real-mode int {int:02x}h ax={ax:04x} not implemented");
             unsafe { mem::wr16(s + rm::FLAGS, mem::rd16(s + rm::FLAGS) | 1) };

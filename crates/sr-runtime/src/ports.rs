@@ -97,9 +97,9 @@ impl Gameport {
 
 pub struct Vga {
     pub dac: [[u8; 3]; 256],
-    write_index: u8,
+    pub write_index: u8,
     read_index: u8,
-    write_comp: usize,
+    pub write_comp: usize,
     read_comp: usize,
     pub dac_dirty: bool,
     misc_index: [u8; 4],
