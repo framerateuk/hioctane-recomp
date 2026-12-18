@@ -138,7 +138,32 @@ fn install_timing(m: &mut Machine) -> Result<(), String> {
     let site = s2_soft::find_unique(m, ELAPSED, "elapsed ticks")?;
     let link = m.img.to_link(site).ok_or("elapsed ticks outside the image")?;
     m.install_hook("elapsed ticks (waits on the tick counter)", link, ELAPSED, elapsed_ticks)?;
+
+    // The in-race pause menu (Esc) is its own loop: it redraws the screen and reads the arrow keys, Enter and Esc
+    // without the frame timer, so ticks, keys and pictures are served at its top as well (where it reads the
+    // tick counter for the blinking item: `mov eax, [ticks] / and eax, 10h / mov [ebp-10h], eax / call`).
+    let pattern: Vec<Option<u8>> = [Some(0xa1)]
+        .into_iter()
+        .chain([None; 4])
+        .chain([0x83, 0xe0, 0x10, 0x89, 0x45, 0xf0, 0xe8].into_iter().map(Some))
+        .collect();
+    let site = find_masked(m, &pattern, "pause menu")?;
+    let link = m.img.to_link(site).ok_or("pause menu outside the image")?;
+    m.install_observer("pause menu loop (clock, keys, picture)", link, pause_menu)?;
     Ok(())
+}
+
+/// One pass of the pause menu's loop: the ticks and keys of the wall clock, the picture, about 60 passes a second.
+fn pause_menu(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
+    if crate::time::cooperative_timer() {
+        if let Some(s) = m.sched.as_ref() {
+            s.cooperative_frame();
+        }
+        crate::vga::frame();
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    crate::stop_point(m);
+    HookResult::Resume(tramp)
 }
 
 /// The frame timer's start. With the cooperative timer the ticks of the wall clock since the last frame are

@@ -33,7 +33,30 @@ pub fn start(thread: HANDLE) {
     *SAMPLES.lock().unwrap() = Some(Samples::default());
     let h = thread as usize;
     std::thread::spawn(move || {
+        // every 5 s, the hottest places of the last 5 s (a hang shows in the log even when the program is killed)
+        let mut window: HashMap<u32, u32> = HashMap::new();
+        let mut since = std::time::Instant::now();
         loop {
+            if since.elapsed().as_secs() >= 5 {
+                let mut v: Vec<_> = window.drain().collect();
+                v.sort_by(|a, b| b.1.cmp(&a.1));
+                let total: u32 = v.iter().map(|x| x.1).sum();
+                let m = crate::machine();
+                let top: Vec<String> = v
+                    .iter()
+                    .take(8)
+                    .map(|(a, c)| {
+                        let at = match m.img.to_link(*a) {
+                            Some(l) => format!("{l:#07x}"),
+                            None if m.arena.contains(*a) => format!("arena {a:#x}"),
+                            None => crate::trap::module_of(*a),
+                        };
+                        format!("{at} {}%", *c as u64 * 100 / total.max(1) as u64)
+                    })
+                    .collect();
+                crate::info!("sampler, last 5 s ({total} samples): {}", top.join(", "));
+                since = std::time::Instant::now();
+            }
             std::thread::sleep(std::time::Duration::from_micros(500));
             let thread = h as HANDLE;
             // nothing may allocate or lock while the guest is stopped (it may hold the
@@ -55,6 +78,7 @@ pub fn start(thread: HANDLE) {
             let mut s = SAMPLES.lock().unwrap();
             let Some(s) = s.as_mut() else { break };
             let key = eip / BUCKET * BUCKET;
+            *window.entry(key).or_default() += 1;
             *s.all.entry(key).or_default() += 1;
             s.total += 1;
             if extra {
