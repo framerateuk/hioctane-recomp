@@ -287,9 +287,12 @@ impl StaticCells {
 /// list (a first value of 2 left the view empty there for 2 s).
 pub const NOLIST_REACH: usize = 8;
 
-/// The cells within this many of the camera's (a square of 5 x 5 at 2: up to about 20 000 units, against the
-/// original far plane's 50 000) are part of a camera cell without a list's base, whatever the borrowed lists hold.
-pub const NOLIST_NEAR: usize = 2;
+/// The cells within this many of the camera's are part of a camera cell without a list's base, whatever the
+/// borrowed lists hold (inside the frustum's box, as every base). 6 cells (49 152 units) = the original far plane
+/// (50 000): there the view is at least what the 1996 game showed. 2 lost the road ahead on long stretches without
+/// lists (nothing under it drawn, so never "backed"); the game draws the whole box there, at 300 % far buildings
+/// that vanished closer (Screamer 2 California / Egypt, 18 Dec 2026).
+pub const NOLIST_NEAR: usize = 6;
 
 /// The base's list for a camera cell without one (the engine then draws its whole frustum
 /// box, floating objects included): the designers' list of the nearest cell with one (its
@@ -328,8 +331,8 @@ pub fn nearby_list(lists: &[Vec<u32>], cell: (usize, usize), at: (f64, f64), las
     }
     let mut set: std::collections::BTreeSet<u32> = nearest.map(|n| lists[n.1].iter().copied().collect()).unwrap_or_default();
     set.extend(last.into_iter().flatten().copied());
-    // the cells round the camera (NOLIST_NEAR): the borrowed lists can miss the ground the car stands on (Screamer 2,
-    // Rally's Canada: road and buildings gone round the car, 18 Dec 2026); objects this near are in view from here
+    // the cells round the camera (NOLIST_NEAR): the borrowed lists can miss the ground the car stands on and the road
+    // ahead (Screamer 2, Rally's Canada, 18 Dec 2026); the game draws every cell of its box there
     for r in r0.saturating_sub(NOLIST_NEAR)..=(r0 + NOLIST_NEAR).min(GRID - 1) {
         for c in c0.saturating_sub(NOLIST_NEAR)..=(c0 + NOLIST_NEAR).min(GRID - 1) {
             set.insert((r as u32) << 16 | c as u32);
