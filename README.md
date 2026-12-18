@@ -1,251 +1,142 @@
-<p align="center">
-  <img src="assets/logo.png" alt="Screamer Rally" width="520">
-</p>
+# Screamer 2 Recomp
 
-<h3 align="center">The 1997 arcade rally classic, running natively on Windows 10 and 11</h3>
+**Screamer 2** (Milestone / Virgin Interactive, 1996) running natively on Windows 10 / 11 and
+on the Steam Deck: no DOSBox, no emulator. The game's own code runs directly on your processor,
+with a modern renderer, widescreen, 60 frames a second and controller support around it.
 
-<p align="center">
-  <img src="https://img.shields.io/badge/Windows-10%20%7C%2011-0078D6?logo=windows&logoColor=white" alt="Windows 10 | 11">
-  <img src="https://img.shields.io/badge/Direct3D-11-2E7D32" alt="Direct3D 11">
-  <img src="https://img.shields.io/badge/built%20with-Rust-B7410E?logo=rust&logoColor=white" alt="Built with Rust">
-  <img src="https://img.shields.io/badge/license-GPL--3.0-1565C0" alt="GPL-3.0">
-</p>
-
-<p align="center">
-  <a href="https://github.com/Rick-Barber/ScreamerRally-Recomp/releases"><b>Download</b></a> ·
-  <a href="#features">Features</a> ·
-  <a href="#getting-started">Getting started</a> ·
-  <a href="#how-it-works">How it works</a> ·
-  <a href="#building-from-source">Building</a>
-</p>
-
----
-
-**Screamer Rally** (Milestone, 1997) was one of the great arcade racers of the MS-DOS and
-3dfx era. This project brings it to modern Windows **without an emulator**: the game's own
-32-bit x86 code runs directly on your processor, while everything it expected from a 1997
-PC (DOS, the DOS/4GW extender, the BIOS, timers, the sound card, the CD drive and the 3dfx
-Voodoo card) is reimplemented natively. The physics, the AI, the tracks, the cars and the
-music are the original's, untouched; around them, a new renderer, widescreen, high frame
-rates, controllers with vibration, CRT shaders and an in-game settings menu.
+This is a fork of [ScreamerRally-Recomp](https://github.com/Rick-Barber/ScreamerRally-Recomp),
+which does the same for Screamer Rally (1997). The two games share most of their engine, so
+Screamer 2 runs on the same runtime through a map of where each part of the engine moved
+between the two programs.
 
 > [!IMPORTANT]
-> No game data is included. You need your own copy of the original game: an image of the
-> CD, or the DOS game installed on disk.
+> No game files are included. You need your own copy of Screamer 2: the GOG release, or the
+> original CD.
 
-## Screenshots
+<!-- screenshots -->
 
-<table>
-  <tr>
-    <td width="50%"><img src="assets/screenshot1.png" alt="A snowy stage in 16:9 widescreen with the Claude Renderer"></td>
-    <td width="50%"><img src="assets/screenshot2.png" alt="An autumn stage with CRT emulation and the rear-view mirror"></td>
-  </tr>
-  <tr>
-    <td align="center"><sub>16:9 widescreen with the Claude Renderer</sub></td>
-    <td align="center"><sub>CRT emulation, with the rear-view mirror</sub></td>
-  </tr>
-</table>
+## What you get
 
-## Features
+- **The Claude Renderer**: Rally Recomp's modern Direct3D 11 renderer, with sharp
+  high-resolution 3D, the original's transparency and scenery, and a 300 % draw distance.
+- **Widescreen** that shows more at the sides (Hor+), at any aspect ratio.
+- **60 frames a second**: extra frames drawn between the game's 33 steps a second, for smooth
+  motion with unchanged physics.
+- **Controllers** (XInput, with vibration), keyboard, or both.
+- **The original look** if you want it: switch to the original Glide renderer in the settings
+  (F12). Bilinear filtering is on by default, as on a 3dfx Voodoo card.
+- The CD music, from your disc image.
 
-### The Claude Renderer
-A new renderer that draws the 3D world from the game's own data, frame by frame, while the
-look stays the 1997 one: the same models, textures, colours and cameras.
+## Setting up
 
-* **Your screen's full resolution**, up to 4K and beyond, with a render scale from 50 to 200 %.
-* **Floating-point precision**: no wobbling polygons, no seams, no jittering textures close
-  to the camera.
-* **Full detail at any distance**: no simplified far cars and no cracks between track sections.
-* **Correct overlaps** with a depth buffer, where the original sorted polygons and sometimes
-  got it wrong.
-* **Less pop-in**: the scenery the game shows from any part of the track in view is drawn,
-  three times as far as the original.
-* **Faithful details**: car windows, stickers and number plates in the right order, the
-  water's reflections, shadows, dust and tyre marks no longer cut by bumps.
-* **Camera collision**: the chase cameras stay in front of walls instead of cutting through them.
-* The original 3dfx Glide drawing is still one setting away.
+Download `Screamer2Recomp-<version>.zip` from the [Releases](../../releases) page. The same
+download works on Windows and on the Steam Deck.
 
-### Smooth and wide
-* **High frame rates**: the game keeps simulating at the 33 steps per second its physics
-  was tuned for, and the frames in between are interpolated, at your display's refresh rate
-  or as fast as your PC allows.
-* **Widescreen** that shows more of the track instead of stretching it, in any window
-  shape or as 16:9, 21:9, 32:9 or the original 4:3; the menus' 3D scenes widen too.
-* Windowed, borderless or exclusive fullscreen at any resolution and refresh rate
-  (Alt+Enter switches).
+**If you have Screamer 2 from GOG:**
 
-### CRT emulation
-* A port of [ShaderGlass](https://github.com/mausimus/ShaderGlass) built into the game, with
-  **108 RetroArch CRT shaders** (crt-royale, crt-geom, crt-guest-advanced, crt-lottes,
-  newpixie and more) applied to the game's own 480-line picture.
-* Every shader parameter adjustable, favourites, search, profiles, snapshots and a
-  hold-to-compare key.
+1. Unzip the download into your Screamer 2 game folder (the one with `GAME.GOG` in it).
+2. Run `Screamer2Recomp.exe`.
 
-### Day, night and fog
-* Race any track by **day, at night or in fog**, and switch **live, in the middle of a race**:
-  sky, lights, fog and headlights change on the spot. (In 1997, night and fog only came in
-  some championship stages.)
+**If you have the Screamer 2 CD:**
 
-### Controls
-* **XInput controllers** (Xbox and compatible pads and wheels), plugged in at any time, with
-  **analog steering, throttle and brake** through the game's own joystick code.
-* **Vibration**, which the original never had: impacts, landings, the road surface and wheel
-  spin, from what the game computes every step.
-* Remappable buttons, dead zones, sensitivity and response curves; the controller works the
-  menus too. The keyboard keeps the original controls.
+1. Unzip the download into a new folder.
+2. Put an image of your Screamer 2 CD in the same folder: `.cue` and `.bin`, `.iso` or `.mds`.
+   With a `.cue` / `.bin` image you get the CD music too.
+3. Put an image of your **Screamer Rally** CD there as well. The game needs the 3dfx version of
+   Screamer 2, `S2_3DFX.EXE`, from Virgin's "Screamer 2 Patch for 3D Cards", which shipped on
+   the Screamer Rally CD. The program takes it from there by itself. If you already have the
+   file `S2_3DFX.EXE`, you can put that in the folder instead.
+4. Run `Screamer2Recomp.exe`.
 
-### Comfort
-* **In-game settings** (F12 or the controller's View button) over the paused game, applied
-  at once.
-* **Unlock all content** (tracks, championships, the bonus car) without touching your saves.
-* **Autopilot**: Tab hands your car to the game's own AI.
-* **CD music** played straight from the disc image, no drive needed, with its own volume.
-* Sound effects mixed at the original 11 kHz or at full rate.
-* A first-run window that finds your game: point it at a folder and play.
+The first run finds everything by itself. If something is missing, a message says what.
 
-## Getting started
+### Steam Deck
 
-1. Download the latest release from the
-   [Releases page](https://github.com/Rick-Barber/ScreamerRally-Recomp/releases) and unzip it
-   into any folder.
-2. Run **`ScreamerRally.exe`**.
-3. The first time, click **Choose game folder…** and pick the folder with your copy of the
-   game. It is checked, remembered, and the game starts.
+1. Set up the folder as above, anywhere on the Deck (for example in `~/Games/Screamer2`). For
+   the GOG release, install the game with [Heroic](https://heroicgameslauncher.com/) or copy
+   its folder from a PC.
+2. In Desktop Mode, open Steam: *Games > Add a Non-Steam Game to My Library*, browse to
+   `Screamer2Recomp.exe` and add it.
+3. In the shortcut's *Properties*:
+   - *Compatibility*: force **Proton 11**.
+   - *Launch options*: `PROTON_USE_WOW64=1 SR_COOPERATIVE_TIMER=1 %command%`
+4. Back in Gaming Mode, play.
 
-**Your copy of the game** can be either:
+## Playing
 
-| | What to pick | Music |
-|---|---|---|
-| **CD image** (Italian or English edition) | the folder holding the `.mds` + `.mdf`, or the `.cue` + `.bin`, or an `.iso` | from the CD's audio tracks (`.mds`, `.cue`); an `.iso` has none |
-| **The DOS game installed on disk** | its folder with `STRT3FX.EXE`, `DATA` and `GFX` (also the version that runs without the CD) | none |
+| | |
+|---|---|
+| **F12** (controller: Back / View) | settings: renderer, filtering, widescreen, controls, CRT shaders ... |
+| **Alt+Enter** | window / fullscreen |
 
-The game plays in the language of your copy (Italian or English). Your game files are only
-read, never changed; settings, saves and replays are kept in the `data` folder next to the
-program. The player guide (`README.md` in the package, [docs/USER_GUIDE.md](docs/USER_GUIDE.md)
-here) describes every option.
+Settings are kept in `data\settings.ini` next to the program, saves and replays in `data\C\SR`.
+If the game does not start, `logs\runtime.log` says why.
 
-**Requirements:** Windows 10 or 11 (64-bit) and a Direct3D 11 graphics card.
+## Known limits
 
-## Controls
-
-| | Keyboard | Controller |
-|---|---|---|
-| Steer, accelerate, brake | arrow keys | left stick, right trigger, left trigger |
-| Gear up / down | Right Shift / Ctrl | RB / LB |
-| Camera | F1–F4, or C for the next one | Y or right stick click |
-| Rear-view mirror | M | X |
-| Autopilot | Tab | left stick click |
-| Pause | Esc | Start |
-| Settings | F12 | View / Back |
-| Window ↔ fullscreen | Alt+Enter | |
+- The visibility at the 300 % draw distance is much better than the original's but not
+  perfect: now and then a far building or a stretch of road ahead appears late.
+- Only the 3dfx program (`S2_3DFX.EXE`, the one on the Screamer Rally CD and in GOG's release)
+  is supported. The later static-linked `s23dfx.exe` is a different build.
 
 ## How it works
 
-The original program, `STRT3FX.EXE` (the 3dfx Glide build), is a 32-bit protected-mode DOS
-program. A small launcher prepares a 32-bit Windows process, loads the program's Linear
-Executable image unchanged and runs it on the CPU. Everything the game expected from its
-1997 environment is provided natively in Rust:
+Everything in the [upstream project's description](docs/README-ScreamerRally-Recomp.md#how-it-works)
+applies: the original 32-bit DOS program is loaded unchanged and runs on the CPU, while DOS,
+DOS/4GW, the timers, the HMI sound library, MSCDEX and the 3dfx Glide card are reimplemented in
+Rust. On top of that, for Screamer 2:
 
-* **DOS, DPMI and the BIOS**: file, memory and interrupt services; the few privileged
-  instructions and segment tricks are caught and answered by a trap layer.
-* **Timers and interrupts**: the PC's timer and interrupt controller, paced in real time.
-* **Sound**: the HMI SOS sound library is replaced by a native mixer (WASAPI).
-* **CD-ROM**: MSCDEX and the CD's audio tracks, read from your disc image.
-* **Graphics**: the 3dfx Glide 2 API on Direct3D 11, and the Claude Renderer, which reads
-  the world, models, textures and transforms from the game's memory and draws them itself.
-* **Executable profiles**: every patch and hook is tied to the exact executable (by its
-  SHA-256) and checks the original bytes before it changes anything.
+- **An address map** (`crates/sr-runtime/src/profile/s2_3dfx_map.rs`) translates every
+  address the runtime knows in Screamer Rally's `STRT3FX.EXE` to Screamer 2's `S2_3DFX.EXE`.
+  It is made by `tools/screamer2/addrmap.py`, which compares the two programs with their
+  relocations masked out (so code that only moved compares equal), plus a few ranges checked
+  by hand. Hooks whose bytes are not found in Screamer 2 are skipped with a warning.
+- **A second polygon clipper** that Rally never runs but Screamer 2's 3D menu does: its 40
+  segment-register accesses are patched like the first clipper's.
+- **Per-texture colour keys**: Screamer 2's animated materials use a different transparent
+  colour in each frame.
+- **Finding the game**: GOG's folder (its `GAME.DAT` is a cue sheet), or the CD image alone,
+  which the game runs from as after a full installation; the 3dfx program is read from the
+  Screamer Rally CD image and checked by its SHA-256.
 
-The reverse-engineering notes are in [docs/re/strt3fx.md](docs/re/strt3fx.md) and
-[docs/re/native/](docs/re/native/); the approach in [docs/02-architecture.md](docs/02-architecture.md).
+The changes to the runtime are in the commits after `26ef14a`.
 
 ## Building from source
 
-Requirements: Windows 10/11, Visual Studio 2022 (C++ build tools) and Rust (stable) with the
-32-bit target:
+On Windows 10 / 11, with Visual Studio 2022 (C++ build tools) and Rust (stable) with the 32-bit
+target:
 
 ```powershell
 rustup target add i686-pc-windows-msvc
-cargo build --release
+$env:SR_GAME = "screamer2"; $env:SR_ICON = "screamer2.ico"
+cargo build --release -p screamer --no-default-features
 ```
 
-The workspace builds for `i686-pc-windows-msvc` by default (`.cargo/config.toml`): the
-original code is 32-bit, so the program is a 32-bit process. The executable is
-`target\i686-pc-windows-msvc\release\ScreamerRally.exe`.
+The program is `target\i686-pc-windows-msvc\release\ScreamerRally.exe`; rename it to
+`Screamer2Recomp.exe`. `SR_GAME=screamer2` makes the Screamer 2 build (without it you get
+Screamer Rally Recomp, as upstream); `SR_ICON` picks its icon. On macOS or Linux,
+[cargo-xwin](https://github.com/rust-cross/cargo-xwin) builds the same with
+`cargo xwin build --release --target i686-pc-windows-msvc -p screamer --no-default-features`.
 
-CRT emulation needs its shader library next to the executable, generated from a
-[ShaderGlass](https://github.com/mausimus/ShaderGlass) source checkout (its generated
-headers; nothing in it is built or run):
-
-```powershell
-.\target\i686-pc-windows-msvc\release\srtool.exe crt-pack <ShaderGlass folder> target\i686-pc-windows-msvc\release\crt-shaders.pak crt
-```
-
-**Packaging:** `powershell -ExecutionPolicy Bypass -File tools\package.ps1` builds the
-release and creates `dist\ScreamerRally-<version>.zip` with the program, the player guide,
-the licence, a notice and the CRT shader library (from `$env:SHADERGLASS` or
-`work\thirdparty\ShaderGlass`).
-
-<details>
-<summary><b>Command line and diagnostics</b></summary>
-
-| Option | Meaning |
-|---|---|
-| `--disc PATH` | the game for this run: a CD image (`.mds`, `.cue`, `.iso`) or the installed game's folder; not remembered |
-| `--data DIR` | folder for settings, saves and the game's drive C: (default: `data` next to the exe) |
-| `--filter nearest\|bilinear\|game` | texture filtering (default `nearest`) |
-| `--fullscreen` | start in borderless fullscreen |
-| `--aspect auto\|16:9\|21:9\|32:9\|4:3` | the picture's shape |
-| `--input auto\|keyboard\|controller` | input mode for this run |
-| `--keys "t:KEY,..."` | scripted keyboard input, e.g. `"12:ENTER,40:UP+,50:UP-"` |
-| `--pad "t:INPUT,..."` | scripted controller, e.g. `"40:RT=1,45:LX=-0.5,47:LX=0,50:A"` |
-| `--seconds N` | stop after N seconds and log statistics |
-| `--dump-frames DIR[,N]` | save every N-th frame as PNG |
-| `--log info\|debug\|trace` | log detail (`logs\runtime.log` next to the exe) |
-
-Diagnostic environment variables: `SR_DETERMINISTIC=1` (virtual time: a scripted run
-repeats exactly), `SR_AUTOPILOT=1`, `SR_SHOT=DIR,EVERY[,FIRST,LAST]` (presented frames as
-PNG), `SR_TRACE_EVERY=N` (every Glide call of every N-th frame), `SR_STATE_TRACE=FILE` /
-`SR_STATE_DUMP=DIR,FRAME` (game memory per frame), `SR_NATIVE=0|1` (the renderer),
-`SR_INTERP=0|1`, `SR_DEPTH=0|1`, `SR_DETAIL=0|1`, `SR_PRECISE=0|1`, `SR_VISIBILITY=0|1`,
-`SR_CONDITION=0..3`, `SR_DRAW_DISTANCE=N`, `SR_SAMPLE=1` (sampling profiler),
-`SR_DUMP_WORLD=DIR` (the loaded world as OBJ), `SR_RUMBLE_LOG=FILE` (vibration),
-`SR_NO_LAUNCHER=1`. The topic documents in `docs/re/` describe the rest.
-
-</details>
-
-## Repository layout
-
-| Path | Content |
-|---|---|
-| `apps/screamer` | `ScreamerRally.exe`: launcher, game host, settings, first-run window |
-| `apps/srtool` | developer tool: disc images, the game's `.DAT` archives, the executable (`dis`), the CRT shader pack |
-| `crates/sr-runtime` | loader, trap layer, DOS/DPMI/BIOS/MSCDEX, timers, Glide, executable profiles, the Claude Renderer's extraction side |
-| `crates/sr-render` | window, Direct3D 11 Glide pipeline, the Claude Renderer, the settings overlay |
-| `crates/sr-scene` | the scene description the renderer draws |
-| `crates/sr-crt` | CRT emulation: ShaderGlass's shader runtime, ported |
-| `crates/sr-audio` | WASAPI output and mixer (CD music, sound effects) |
-| `crates/sr-input` | XInput controllers: mapping, dead zones, curves, vibration |
-| `crates/sr-disc` | disc images (MDS/MDF, CUE/BIN, ISO), ISO 9660, the game's `.DAT` archives |
-| `crates/sr-le` | Linear Executable parser and relocator |
-| `docs` | architecture, reverse-engineering notes, the player guide |
+The CRT shader library (`crt-shaders.pak`) is the upstream release's; see the
+[upstream build notes](docs/README-ScreamerRally-Recomp.md#building-from-source).
 
 ## Legal
 
 This project contains **no part of the original game**: no game data and no executables. It
 runs the copy you provide and never modifies it.
 
-*Screamer Rally* and its logo are © 1997 Milestone / Virgin Interactive; this project is not
+*Screamer 2* and *Screamer Rally* are © Milestone / Virgin Interactive; this project is not
 affiliated with or endorsed by them.
 
-The code is released under the **GNU General Public License v3.0** ([LICENSE](LICENSE)). CRT
-emulation is a port of [ShaderGlass](https://github.com/mausimus/ShaderGlass) by mausimus
-(GPL-3.0); the shader library holds the
-[libretro slang-shaders](https://github.com/libretro/slang-shaders), each under its authors'
-licence.
+The code is released under the **GNU General Public License v3.0** ([LICENSE](LICENSE)).
 
 ## Credits
 
-* **Milestone**, for the original game.
-* **mausimus**, for ShaderGlass, and the libretro shader authors.
-* Developed with [Claude Code](https://claude.com/claude-code).
+- **Milestone**, for the original game, and Virgin Interactive for the 3D card patch.
+- **Rick-Barber**, for [ScreamerRally-Recomp](https://github.com/Rick-Barber/ScreamerRally-Recomp),
+  on which all of this runs.
+- **Cyberbonzo**, for the [Proton fixes](https://github.com/Cyberbonzo/ScreamerRally-Recomp)
+  that make it run on the Steam Deck.
+- **mausimus**, for ShaderGlass, and the libretro shader authors (CRT emulation).
+- The Screamer 2 work was developed with [Claude Code](https://claude.com/claude-code).

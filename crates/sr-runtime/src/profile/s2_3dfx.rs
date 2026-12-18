@@ -1,7 +1,7 @@
 //! Screamer 2's 3dfx program (`S2_3DFX.EXE`, the patch that loads `GLIDE2X.OVL`), run through Rally's
 //! profile: the engine is largely Screamer Rally's, so every link address the runtime knows from
 //! `STRT3FX.EXE` is translated to Screamer 2's through an address map made by comparing the two
-//! programs (`s2_3dfx_map.rs`, from the Retrodeck repo's `games/windows/Screamer 2 Recomp/tools/addrmap.py`).
+//! programs (`s2_3dfx_map.rs`, made by `tools/screamer2/addrmap.py`).
 //! Hooks and patches whose bytes are not there in Screamer 2 are skipped with a warning.
 
 use crate::Machine;
