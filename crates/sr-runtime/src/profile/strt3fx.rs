@@ -110,6 +110,11 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
             skipped += 1;
         }
     }
+    if m.core_only {
+        for (link, bytes) in super::s2_3dfx::CLIPPER2_SEGMENT_SITES {
+            m.patch_segment_site(*link, bytes)?;
+        }
+    }
     crate::info!("segment emulation: {} sites patched, {skipped} skipped", m.seg_sites.len());
     let mut protect = crate::widescreen::protected(m);
     protect.extend(crate::lod::protected(m));
