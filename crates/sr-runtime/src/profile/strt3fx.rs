@@ -110,7 +110,7 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
             skipped += 1;
         }
     }
-    if m.core_only {
+    if m.img.xlat.is_some() {
         for (link, bytes) in super::s2_3dfx::CLIPPER2_SEGMENT_SITES {
             m.patch_segment_site(*link, bytes)?;
         }

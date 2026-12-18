@@ -13,7 +13,11 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
     m.img.xlat = Some(map::S2_3DFX_MAP);
     m.lenient = true;
     // the game draws through its own Glide calls: Rally's renderer and data readers stay out
-    m.core_only = true;
+    // SR_S2_EXTRAS=1 (test): Rally's extras installed as well (Claude Renderer, detail, visibility, camera ...)
+    m.core_only = std::env::var("SR_S2_EXTRAS").map_or(true, |v| v.trim() != "1");
+    if !m.core_only {
+        crate::warn!("Screamer 2: Rally's extras installed (SR_S2_EXTRAS=1, test)");
+    }
     crate::info!("Screamer 2: Rally's profile through an address map of {} ranges", map::S2_3DFX_MAP.len());
     super::strt3fx::install(m)
 }
