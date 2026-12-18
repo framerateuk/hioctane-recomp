@@ -84,7 +84,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings {
+        let s = Settings {
             game: None,
             earlier_games: Vec::new(),
             window: sr_render::window::WindowMode::Windowed,
@@ -119,8 +119,19 @@ impl Default for Settings {
             crt_favorites: Vec::new(),
             crt_recent: Vec::new(),
             crt_params: BTreeMap::new(),
-        }
+        };
+        if crate::SCREAMER2 { screamer2_defaults(s) } else { s }
     }
+}
+
+/// The Screamer 2 build's defaults (tested on the Deck, 18 Dec 2026): no depth buffer (the game
+/// sorts its polygons; with one the smoke and grass puffs sank into the ground), bilinear
+/// filtering as on a Voodoo card, borderless fullscreen.
+fn screamer2_defaults(mut s: Settings) -> Settings {
+    s.depth_buffer = false;
+    s.filter = sr_render::Filter::Bilinear;
+    s.window = sr_render::window::WindowMode::Borderless;
+    s
 }
 
 fn sources(v: &[Source]) -> String {
