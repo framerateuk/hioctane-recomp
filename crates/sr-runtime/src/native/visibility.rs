@@ -287,6 +287,10 @@ impl StaticCells {
 /// list (a first value of 2 left the view empty there for 2 s).
 pub const NOLIST_REACH: usize = 8;
 
+/// The cells within this many of the camera's (a square of 5 x 5 at 2: up to about 20 000 units, against the
+/// original far plane's 50 000) are part of a camera cell without a list's base, whatever the borrowed lists hold.
+pub const NOLIST_NEAR: usize = 2;
+
 /// The base's list for a camera cell without one (the engine then draws its whole frustum
 /// box, floating objects included): the designers' list of the nearest cell with one (its
 /// centre nearest to the camera, `at` = (row, column) in fractional cells, within
@@ -324,7 +328,13 @@ pub fn nearby_list(lists: &[Vec<u32>], cell: (usize, usize), at: (f64, f64), las
     }
     let mut set: std::collections::BTreeSet<u32> = nearest.map(|n| lists[n.1].iter().copied().collect()).unwrap_or_default();
     set.extend(last.into_iter().flatten().copied());
-    set.insert((r0 as u32) << 16 | c0 as u32);
+    // the cells round the camera (NOLIST_NEAR): the borrowed lists can miss the ground the car stands on (Screamer 2,
+    // Rally's Canada: road and buildings gone round the car, 18 Dec 2026); objects this near are in view from here
+    for r in r0.saturating_sub(NOLIST_NEAR)..=(r0 + NOLIST_NEAR).min(GRID - 1) {
+        for c in c0.saturating_sub(NOLIST_NEAR)..=(c0 + NOLIST_NEAR).min(GRID - 1) {
+            set.insert((r as u32) << 16 | c as u32);
+        }
+    }
     Some(set.into_iter().collect())
 }
 
@@ -1034,19 +1044,30 @@ mod tests {
     #[test]
     fn a_cell_without_a_list_takes_the_nearest_list_and_the_last() {
         let e = |r: u32, c: u32| r << 16 | c;
+        // the borrowed lists plus the square of NOLIST_NEAR cells round the camera's cell, sorted
+        let with_near = |cell: (u32, u32), borrowed: &[u32]| {
+            let mut set: std::collections::BTreeSet<u32> = borrowed.iter().copied().collect();
+            let n = NOLIST_NEAR as u32;
+            for r in cell.0.saturating_sub(n)..=cell.0 + n {
+                for c in cell.1.saturating_sub(n)..=cell.1 + n {
+                    set.insert(e(r, c));
+                }
+            }
+            Some(set.into_iter().collect::<Vec<u32>>())
+        };
         let mut lists = vec![Vec::new(); GRID * GRID];
         // (10, 10) has no list; (10, 11) and (9, 9) next to it do, (10, 13) farther away
         lists[10 * GRID + 11] = vec![e(10, 11), e(10, 12)];
         lists[9 * GRID + 9] = vec![e(9, 9), e(8, 9)];
         lists[10 * GRID + 13] = vec![e(10, 13)];
-        // the camera near (10, 11)'s side of its cell: (10, 11)'s list and its own cell
-        assert_eq!(nearby_list(&lists, (10, 10), (10.5, 10.9), None), Some(vec![e(10, 10), e(10, 11), e(10, 12)]));
+        // the camera near (10, 11)'s side of its cell: (10, 11)'s list and the cells round it
+        assert_eq!(nearby_list(&lists, (10, 10), (10.5, 10.9), None), with_near((10, 10), &[e(10, 11), e(10, 12)]));
         // near (9, 9)'s corner: (9, 9)'s, merged with the last list
-        assert_eq!(nearby_list(&lists, (10, 10), (10.1, 10.1), Some(&[e(7, 7)])), Some(vec![e(7, 7), e(8, 9), e(9, 9), e(10, 10)]));
+        assert_eq!(nearby_list(&lists, (10, 10), (10.1, 10.1), Some(&[e(7, 7)])), with_near((10, 10), &[e(7, 7), e(8, 9), e(9, 9)]));
         // two cells away: found in the second ring
-        assert_eq!(nearby_list(&lists, (10, 15), (10.5, 15.5), None), Some(vec![e(10, 13), e(10, 15)]));
+        assert_eq!(nearby_list(&lists, (10, 15), (10.5, 15.5), None), with_near((10, 15), &[e(10, 13)]));
         // nothing within NOLIST_REACH: the last list, or none
-        assert_eq!(nearby_list(&lists, (100, 100), (100.5, 100.5), Some(&[e(7, 7)])), Some(vec![e(7, 7), e(100, 100)]));
+        assert_eq!(nearby_list(&lists, (100, 100), (100.5, 100.5), Some(&[e(7, 7)])), with_near((100, 100), &[e(7, 7)]));
         assert_eq!(nearby_list(&lists, (100, 100), (100.5, 100.5), None), None);
         assert_eq!(nearby_list(&[], (10, 10), (10.5, 10.5), None), None);
     }
