@@ -13,7 +13,21 @@ between the two programs.
 > No game files are included. You need your own copy of Screamer 2: the GOG release, or the
 > original CD.
 
-<!-- screenshots -->
+<p align="center">
+  <img src="assets/screenshots/screamer2-ultrawide.jpg" alt="Racing through the woods in 21:9 ultrawide with the Claude Renderer">
+</p>
+
+<table>
+  <tr>
+    <td width="50%"><img src="assets/screenshots/screamer2-title.jpg" alt="The title screen's attract mode on the streets of the city track"></td>
+    <td width="50%"><img src="assets/screenshots/screamer2-race-deck.jpg" alt="A wet race on the Steam Deck, chasing the pack"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>The attract mode, widescreen on the Steam Deck</sub></td>
+    <td align="center"><sub>In the rain on the Steam Deck (16:10)</sub></td>
+  </tr>
+</table>
+<p align="center"><sub>Above: 21:9 ultrawide on Windows. All with the Claude Renderer.</sub></p>
 
 ## What you get
 
