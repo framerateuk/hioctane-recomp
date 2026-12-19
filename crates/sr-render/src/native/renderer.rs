@@ -1212,6 +1212,16 @@ impl NativeRenderer {
         }
         // NDC spans the unclipped rectangle (the clamp above only matters off-target)
         let d3d_vp = viewport_in_target(vp, target.ext, (sx, sy));
+        {
+            static LOGGED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 600 == 0 {
+                sr_runtime::debug!(
+                    "native view: target {:?} game {:?} ext {}, viewport {:?} -> d3d ({}, {}, {}, {}), proj {:?} (center {:?} scale {:?} near {}), camera pos {:?} rot {:?}",
+                    target.size, target.game, target.ext, setup.viewport, d3d_vp.TopLeftX, d3d_vp.TopLeftY, d3d_vp.Width, d3d_vp.Height,
+                    cb.proj, cam.proj.center, cam.proj.scale, cam.proj.near, cam.pos, cam.rot
+                );
+            }
+        }
 
         // culling and draw list
         let mut items = std::mem::take(&mut self.items);

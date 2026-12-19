@@ -20,6 +20,8 @@ use crate::hooks::HookResult;
 mod sites;
 #[path = "screamer_survey.rs"]
 mod survey;
+#[path = "screamer_scene.rs"]
+pub mod scene;
 
 /// Per program: the start-up table index (`strt3fx::CSTART`), the start-up's link address, the HMI timer
 /// functions (Init, UnInit, Register, Alter, Remove, GetRate) and the engine's segment sites.
@@ -87,6 +89,17 @@ fn install(m: &mut Machine, p: &Program) -> Result<(), String> {
     // and the model table pointer: STARTL 12153Ch, STARTH 121540h
     survey::MODELS_PTR.store(if p.cstart == 1 { 0x12153c } else { 0x121540 }, std::sync::atomic::Ordering::Relaxed);
 
+    // the moving objects' cull reads the reciprocal table past its end for far objects (crash)
+    let cull = if p.cstart == 1 { 0x8a913 } else { 0x8abc3 };
+    let at = m.img.link(cull);
+    if unsafe { crate::mem::slice(at, CULL_BYTES.len() as u32) } != CULL_BYTES {
+        return Err(format!("moving objects' cull at {cull:#x}: original bytes differ"));
+    }
+    m.install_observer("moving objects' cull: depth past the table", cull, far_depth)?;
+
+    // stage 4: the world as a native scene
+    scene::install(m, p.cstart == 1)?;
+
     // HMI SOS 3.x digital audio on the native mixer (STARTL's library is 2B0h lower than STARTH's)
     crate::sos_digi::sos3::install(m, if p.cstart == 1 { 0x2b0 } else { 0 })?;
 
@@ -103,6 +116,23 @@ fn install(m: &mut Machine, p: &Program) -> Result<(), String> {
     crate::info!("segment emulation: {} sites patched", m.seg_sites.len());
     crate::segjit::SegJit::init(m, &[]);
     Ok(())
+}
+
+/// `mov esi, [esi] / sub eax, esi / cmp eax, 0`: the moving objects' cull (STARTH `8abc3`, STARTL `8a913`).
+const CULL_BYTES: &[u8] = &[0x8b, 0x36, 0x2b, 0xc6, 0x83, 0xf8, 0x00];
+
+/// The moving objects' cull takes the object's near depth z (eax = depth - radius) and reads the perspective
+/// table (`TABS\PERSP01.TAB`, depths -65536 to 127) at z (`mov ebp, [eax*4 + table]`, its address written into
+/// the instruction at start-up), before the test that skips objects beyond the far limit (about -44000). Under
+/// DOS a car farther than the table read whatever lay before it, harmlessly; here that faults (a crash to the
+/// desktop in a race). A depth past the table is clamped to its end: the object is still skipped.
+/// Observed before the three instructions: eax is raised so that eax - [esi] is at least -65536.
+fn far_depth(_: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
+    let r = unsafe { crate::mem::rd32(f.esi) } as i32;
+    if (f.eax as i32).wrapping_sub(r) < -65536 {
+        f.eax = r.wrapping_sub(65536) as u32;
+    }
+    HookResult::Resume(tramp)
 }
 
 /// Code bytes with wildcards (`None`), found once in the code objects.
@@ -205,6 +235,7 @@ fn frame_timer(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
             std::thread::sleep(clock - now);
         }
     }
+    scene::fake_present();
     crate::vga::frame();
     survey::frame(m, survey::ROWS_PTR.load(std::sync::atomic::Ordering::Relaxed));
     crate::stop_point(m);

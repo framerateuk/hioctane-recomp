@@ -183,6 +183,14 @@ pub fn bank() -> u32 {
     SHARED.lock().unwrap().bank
 }
 
+/// The picture as shown now: size and palette indices (diagnostics).
+pub fn picture() -> Option<(u32, u32, Vec<u8>)> {
+    let s = SHARED.lock().unwrap();
+    let mut px = Vec::new();
+    let (w, h, _) = snapshot(&s, &mut px)?;
+    Some((w, h, px))
+}
+
 /// The presenter's copy of the palette (6-bit DAC values).
 pub fn palette() -> [[u8; 3]; 256] {
     SHARED.lock().unwrap().palette
@@ -335,6 +343,16 @@ static BANK_SWITCHES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU3
 
 static PRESENTER: Mutex<Option<Presenter>> = Mutex::new(None);
 
+/// A 3D layer drawn under the picture: called at every shown frame with the open backend, the picture's size
+/// and its pixels (palette indices, which it may change: a frame tag it put there); draws the layer and returns
+/// the index that marks where it shows through, or None (the picture alone).
+pub type Underlay = fn(&mut dyn crate::glide::Backend, (u32, u32), &mut [u8]) -> Option<u8>;
+static UNDERLAY: std::sync::OnceLock<Underlay> = std::sync::OnceLock::new();
+
+pub fn set_underlay(f: Underlay) {
+    let _ = UNDERLAY.set(f);
+}
+
 /// The game finished a frame (its frame wait): show the picture. Guest thread only.
 pub fn frame() {
     let mut guard = PRESENTER.lock().unwrap();
@@ -368,6 +386,8 @@ pub fn frame() {
             }
             p.opened = Some((w, h));
         }
+        // a 3D layer under the picture (Screamer stage 4): the palette index that marks "3D here"
+        let key = UNDERLAY.get().and_then(|f| f(b.as_mut(), (w, h), &mut p.pixels));
         let mut lut = [0u16; 256];
         for (l, &c) in lut.iter_mut().zip(pal.iter()) {
             let [r, g, b] = rgb8(c);
@@ -375,7 +395,11 @@ pub fn frame() {
         }
         p.px.clear();
         p.px.extend(p.pixels.iter().map(|&i| lut[i as usize]));
-        p.mask.resize(p.px.len(), true);
+        p.mask.clear();
+        match key {
+            Some(k) => p.mask.extend(p.pixels.iter().map(|&i| i != k)),
+            None => p.mask.resize(p.px.len(), true),
+        }
         let part = crate::glide::LfbPart { x0: 0, x1: w, y0: 0, y1: h, anchor: 0 };
         b.lfb_write((0, 0, w, h), &p.px, &p.mask, &[part], None, &[]);
         b.swap(1);
