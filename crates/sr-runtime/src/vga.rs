@@ -183,6 +183,11 @@ pub fn bank() -> u32 {
     SHARED.lock().unwrap().bank
 }
 
+/// The presenter's copy of the palette (6-bit DAC values).
+pub fn palette() -> [[u8; 3]; 256] {
+    SHARED.lock().unwrap().palette
+}
+
 /// A DAC entry was written (port 3C9h): the presenter's copy of the palette.
 pub fn dac_entry(index: u8, rgb: [u8; 3]) {
     SHARED.lock().unwrap().palette[index as usize] = rgb;

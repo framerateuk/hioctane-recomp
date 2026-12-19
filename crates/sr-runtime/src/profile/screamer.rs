@@ -18,6 +18,8 @@ use crate::hooks::HookResult;
 
 #[path = "screamer_sites.rs"]
 mod sites;
+#[path = "screamer_survey.rs"]
+mod survey;
 
 /// Per program: the start-up table index (`strt3fx::CSTART`), the start-up's link address, the HMI timer
 /// functions (Init, UnInit, Register, Alter, Remove, GetRate) and the engine's segment sites.
@@ -79,6 +81,11 @@ fn install(m: &mut Machine, p: &Program) -> Result<(), String> {
         m.install_hook("joystick buttons", 0x10257, &[0x8b, 0xd0, 0x33, 0xc0, 0xec], joystick::read_buttons)?;
         m.install_hook("joystick axis", 0x10263, &[0x51, 0x57, 0x8b, 0xda, 0x81, 0xeb], joystick::read_axis)?;
     }
+
+    // the world grid's row table pointer (stage 3 survey): STARTL 102FA0h, STARTH 102FA4h
+    survey::ROWS_PTR.store(if p.cstart == 1 { 0x102fa0 } else { 0x102fa4 }, std::sync::atomic::Ordering::Relaxed);
+    // and the model table pointer: STARTL 12153Ch, STARTH 121540h
+    survey::MODELS_PTR.store(if p.cstart == 1 { 0x12153c } else { 0x121540 }, std::sync::atomic::Ordering::Relaxed);
 
     // HMI SOS 3.x digital audio on the native mixer (STARTL's library is 2B0h lower than STARTH's)
     crate::sos_digi::sos3::install(m, if p.cstart == 1 { 0x2b0 } else { 0 })?;
@@ -199,6 +206,7 @@ fn frame_timer(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
         }
     }
     crate::vga::frame();
+    survey::frame(m, survey::ROWS_PTR.load(std::sync::atomic::Ordering::Relaxed));
     crate::stop_point(m);
     HookResult::Resume(tramp)
 }
