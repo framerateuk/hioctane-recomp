@@ -1,0 +1,259 @@
+//! Hi-Octane (Bullfrog, 1995): the Revised Edition's `HIOCTANE.EXE` (23 Oct 1995, 736,605 bytes). A Watcom
+//! DOS/4GW program like Screamer, software-drawn (`crate::vga`: mode 13h and VESA 101h, banked), with Bullfrog's
+//! own engine and the Miles AIL 3 sound library (not HMI). Stage 1: the picture, no sound
+//! (games/windows/Hi Octane Recomp/PLAN.md has the survey):
+//! * Watcom start-up: Screamer's code instruction for instruction (`strt3fx::CSTART` row 3);
+//! * the clock: the game counts 120 Hz ticks either through a Miles timer (with a sound card) or its own
+//!   int 8 handler at PIT divisor 26AFh; both run the same counter code. Its start and stop are replaced:
+//!   the tick function `4e470` (a plain near function) goes to the scheduler, and no timer interrupt or Miles
+//!   is involved. The counters only feed a debug readout (`[%d][120]`);
+//! * the picture: shown at the end of the back buffer's copy to the screen (320x200 `5c548`; 640x480 `5d8cc`,
+//!   five 64 KB banks), and at the retrace wait (`5c4e4`: the palette fades and some menus);
+//! * the keyboard: the game's own int 9 handler (`4e660`), delivered by the scheduler as for Rally;
+//! * sound off: the launcher writes `C:\HIOCTANE.CD\SOUND\DIG.INI` and `MDI.INI` with the driver `None`,
+//!   so no Miles driver is loaded (they are real-mode code, called through int 66h).
+
+use crate::Machine;
+use crate::cpu::HookFrame;
+use crate::hooks::HookResult;
+
+/// `strt3fx::CSTART` row of this program.
+const CSTART: u32 = 3;
+const CSTART_AT: u32 = 0x65d4a;
+
+/// The clock's state: 0 stopped, 1 own int 8 handler, 2 Miles timer (handle in `TIMER_HANDLE`).
+const CLOCK_MODE: u32 = 0xdad7d;
+const TIMER_HANDLE: u32 = 0xdad79;
+/// The tick function (`inc [dad65] / inc [dad69]`), near, ends in `ret`.
+const TICK: u32 = 0x4e470;
+const TICK_HZ: u32 = 120;
+/// Game turns (pictures) a second: see `pace`.
+const FRAME_HZ: f64 = 30.0;
+
+pub fn install(m: &mut Machine) -> Result<(), String> {
+    m.core_only = true;
+    crate::interp::set_enabled(false);
+    use super::strt3fx::{CSTART_BYTES, cstart_dos4g};
+    m.install_hook_arg("cstart: DOS/4GW environment setup", CSTART_AT, CSTART_BYTES, cstart_dos4g, CSTART)?;
+
+    // The game's clock runs at 120 Hz (its tick function counts race time, AI, physics): the scheduler's base
+    // rate is that, not HMI's 100 Hz (120 Hz on that base rounds to 100).
+    if let Some(s) = m.sched.as_mut() {
+        s.base_hz = TICK_HZ as f64;
+    }
+    // the clock: start (`push ebx / push edi / push ebp / mov edx, [dad7d]`) and stop (`push ebx / mov eax, [dad7d]`),
+    // the address as loaded (the image is relocated)
+    let mode = m.img.link(CLOCK_MODE).to_le_bytes();
+    let start: Vec<u8> = [0x53, 0x57, 0x55, 0x8b, 0x15].into_iter().chain(mode).collect();
+    let stop: Vec<u8> = [0x53, 0xa1].into_iter().chain(mode).collect();
+    m.install_hook("clock start (tick function on the scheduler)", 0x4e510, &start, clock_start)?;
+    m.install_hook("clock stop", 0x4e5f0, &stop, clock_stop)?;
+
+    // Watcom's `system()`, called only to run `exec\intro.exe` (the intro FLC, a program of its own; `-s` without
+    // sound): no child programs here (its spawn path probes DOS memory with int 21h 48h for a selector). It
+    // fails at once, as with no COMMAND.COM. `push ebx / push ebp / mov ebp, esp / sub esp, 8`
+    m.install_hook("system() (the intro program)", 0x65016, &[0x53, 0x55, 0x89, 0xe5, 0x83, 0xec, 0x08], no_child_program)?;
+
+    // Bullfrog's memory manager takes all memory at start-up: malloc(16 MB) until it fails, then 4 KB less per try
+    // down to 4 KB (thousands of tries). Each one that Watcom's heap cannot serve asks DPMI for a block (int 31h
+    // 0501h, a trap here). A request beyond what is left is answered at the `int 31h`'s set-up, without the trap:
+    // the failure exit (eax = 0), past the fallback to DOS memory for blocks up to 64 KB (int 21h 48h selectors
+    // loaded into ES, not possible natively).
+    // It takes all it is offered: 64 MB (made for 8 MB machines; 256 MB of 16 MB blocks crashed Wine's WOW64 now
+    // and then, an exception in int 31h refused as "not in stack limits").
+    crate::services::dpmi::set_budget_mb(64);
+    m.install_observer("Watcom heap: DPMI block request", 0x72682, dpmi_block_request)?;
+    // Before taking it all, the memory manager sets 64 KB of DOS memory aside and gives it back at the end
+    // (`2bd2a`): on DOS/4GW the C library's heap grows into it afterwards (fopen's malloc(8), Miles, the INI
+    // reader), through the DOS-memory fallback above. Here the budget gets that much (and more) instead.
+    m.install_observer("memory manager: reserve given back", 0x2bd1e, reserve_given_back)?;
+
+    // Start in 640x480 (as the DOSBox package, `games/dos/Hi Octane/patch_exe.py`): the main init sets the screen
+    // mode word and the player's copy of it to 1 (320x200) on every start; 8 = 640x480 with the high-res resources.
+    // `SR_LOWRES=1` keeps 320x200.
+    if std::env::var("SR_LOWRES").as_deref() != Ok("1") {
+        let mode = m.img.link(0x16a73c).to_le_bytes();
+        let set = |v: u8| -> Vec<u8> { [0x66, 0xc7, 0x05].into_iter().chain(mode).chain([v, 0]).collect() };
+        m.patch("start-up screen mode 640x480", 0x29c68, &set(1), &set(8))?;
+        m.patch(
+            "start-up screen mode 640x480 (player)",
+            0x29c79,
+            &[0x66, 0xc7, 0x84, 0x02, 0x10, 0x27, 0x02, 0x00, 0x01, 0x00],
+            &[0x66, 0xc7, 0x84, 0x02, 0x10, 0x27, 0x02, 0x00, 0x08, 0x00],
+        )?;
+    }
+
+    if let Err(e) = crate::vga::init(m) {
+        crate::warn!("{e}");
+    }
+    // the retrace wait: `push dx / mov dx, 3dah / in al, dx / test al, 8 / je (back to in) / pop dx / ret`
+    const RETRACE: &[u8] = &[0x66, 0x52, 0x66, 0xba, 0xda, 0x03, 0xec, 0xa8, 0x08, 0x74, 0xfb, 0x66, 0x5a, 0xc3];
+    m.install_hook("VGA retrace wait", 0x5c4e4, RETRACE, super::s2_soft::retrace_wait)?;
+    // the end of the back buffer's copy to the screen: 320x200 (`5c548`, mode 13h) and 640x480 (`5d8cc`, after
+    // the fifth bank), both at `cmp byte [b6a96], 0` before the pointer is drawn again. (`5d8cc`'s 640x400 path,
+    // VESA 100h, ends in `call` + `ret` with no place for an observer; the game's modes are 1 and 8.)
+    m.install_observer("screen copy done (320x200)", 0x5c56e, present)?;
+    m.install_observer("screen copy done (640x480)", 0x5d95c, present)?;
+
+    super::strt3fx::install_observers(m);
+
+    // The palette (`5c500`: mask, then 768 bytes to 3c9h one port write at a time, a trap each): all at once.
+    // `push ebx / push ebp / mov ebp, esp / mov al, 0ffh`
+    m.install_hook("palette set", 0x5c500, &[0x53, 0x55, 0x89, 0xe5, 0xb0, 0xff], palette_set)?;
+    // The joystick (`29130`): its three ways of timing the gameport's axes (2, 3 or 4 axes) count reads of port
+    // 201h until each axis bit drops, a trap each, up to 10,000 (no stick). Each loop is replaced, at
+    // `mov ecx, 2710h / cli`, by its result: the counts of the controller's position (the virtual gameport), or the
+    // timeout at once with no controller (the keyboard drives). Resumed at its `sti`.
+    for (at, done) in [(0x291bd, 0x291e3), (0x29204, 0x29234), (0x29251, 0x2928b)] {
+        m.install_hook_arg("joystick: gameport timing", at, &[0xb9, 0x10, 0x27, 0x00, 0x00, 0xfa], gameport_timing, done)?;
+    }
+    crate::segjit::SegJit::init(m, &[]);
+    Ok(())
+}
+
+/// The clock's start: the tick function at 120 Hz on the scheduler, recorded as the Miles timer mode (2) so the
+/// game's own stop path and checks see a running clock. Returns 1, as the original.
+fn clock_start(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
+    let mode = m.img.link(CLOCK_MODE);
+    if unsafe { crate::mem::rd32(mode) } == 0 {
+        let tick = m.img.link(TICK);
+        let handle = m.sched.as_ref().map_or(0, |s| s.register(TICK_HZ, tick, false));
+        unsafe {
+            crate::mem::wr32(m.img.link(TIMER_HANDLE), handle);
+            crate::mem::wr32(mode, 2);
+        }
+        crate::info!("clock: tick function {} at {TICK_HZ} Hz on the scheduler (handle {handle})", m.where_(tick));
+    }
+    f.eax = 1;
+    HookResult::Return(0)
+}
+
+/// The clock's stop: the scheduler's event removed. Returns 1, as the original.
+fn clock_stop(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
+    let mode = m.img.link(CLOCK_MODE);
+    if unsafe { crate::mem::rd32(mode) } != 0 {
+        let handle = unsafe { crate::mem::rd32(m.img.link(TIMER_HANDLE)) };
+        if let Some(s) = m.sched.as_ref() {
+            s.remove(handle);
+        }
+        unsafe { crate::mem::wr32(mode, 0) };
+        crate::info!("clock: stopped");
+    }
+    f.eax = 1;
+    HookResult::Return(0)
+}
+
+/// Before `mov ecx, [esp+10h] / mov ebx, eax / mov ax, 0501h / int 31h` in Watcom's heap growth (`72673`, the size
+/// at `[esp+10h]`): a size beyond the DPMI budget goes straight to the failure exit (`7273f`: eax = 0).
+fn dpmi_block_request(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
+    let size = f.stack(4);
+    if size > m.dpmi.free_bytes() {
+        f.eax = 0;
+        return HookResult::Resume(m.img.link(0x7273f));
+    }
+    HookResult::Resume(tramp)
+}
+
+/// Before the 64 KB DOS reserve is freed (`call 65b84`), at `mov eax, [esp] / shr eax, 10h`.
+fn reserve_given_back(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
+    const HEAP_AFTER_GRAB: u32 = 1024 * 1024;
+    m.dpmi.grant(HEAP_AFTER_GRAB);
+    crate::debug!("memory manager: all memory taken; {HEAP_AFTER_GRAB:#x} bytes more for the C library's heap");
+    HookResult::Resume(tramp)
+}
+
+/// `palette_set(rgb)`: 256 entries of 6-bit red, green, blue.
+fn palette_set(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
+    let rgb = f.stack(1);
+    m.io_write(0x3c6, 1, 0xff);
+    m.io_write(0x3c8, 1, 0);
+    for i in 0..0x300 {
+        m.io_write(0x3c9, 1, unsafe { crate::mem::rd8(rgb + i) } as u32);
+    }
+    HookResult::Return(0)
+}
+
+/// The count of an axis at rest. The game calibrates from its first reading, taken as the rest position: the
+/// range is a sixth of it to one and a half times it (`295f8`).
+const STICK_REST: i32 = 1000;
+
+/// A count for `v` (-1023..1023, the virtual gameport's units): a little past the game's calibrated ends at full
+/// deflection.
+fn stick_count(v: i32) -> u32 {
+    let f = v.clamp(-1023, 1023) as f32 / 1023.0 * 1.05;
+    let span = if f < 0.0 { (STICK_REST - STICK_REST / 6) as f32 } else { (STICK_REST / 2) as f32 };
+    (STICK_REST as f32 + f * span).round().max(1.0) as u32
+}
+
+/// A gameport timing loop (counts at `[ebp-18h]` X, `[ebp-14h]` Y, `[ebp-10h]` / `[ebp-0ch]` the other two; al the
+/// last port read, ecx what is left of the 10,000): X = steering, Y = the triggers (left - right: forward is up),
+/// the other axes at rest, the buttons (active low in the high nibble). No controller: the timeout (ecx = 0).
+fn gameport_timing(m: &mut Machine, f: &mut HookFrame, done: u32) -> HookResult {
+    use crate::joystick::GAMEPORT;
+    if !GAMEPORT.is_connected() {
+        f.ecx = 0;
+        f.eax = 0xff;
+        return HookResult::Resume(m.img.link(done));
+    }
+    let x = stick_count(GAMEPORT.axis(0));
+    let y = stick_count(GAMEPORT.axis(3) - GAMEPORT.axis(1));
+    let rest = STICK_REST as u32;
+    unsafe {
+        crate::mem::wr32(f.ebp.wrapping_sub(0x18), x);
+        crate::mem::wr32(f.ebp.wrapping_sub(0x14), y);
+        crate::mem::wr32(f.ebp.wrapping_sub(0x10), rest);
+        crate::mem::wr32(f.ebp.wrapping_sub(0x0c), rest);
+    }
+    f.eax = (!GAMEPORT.pressed() & 0xf) << 4;
+    f.ecx = 10_000 - x.max(y).max(rest).min(9_999);
+    HookResult::Resume(m.img.link(done))
+}
+
+/// `system(command)`: -1, the command could not be run.
+fn no_child_program(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
+    let command = unsafe { crate::mem::cstr(f.stack(1), 128) };
+    crate::info!("system(\"{}\"): not run (no child programs)", String::from_utf8_lossy(&command));
+    let _ = m;
+    f.eax = u32::MAX;
+    HookResult::Return(0)
+}
+
+/// The game's own speed: one game turn per picture, nothing waits for a clock (the race counter goes up once per
+/// frame; DOSBox at twice the cycles races twice as fast). the DOSBox Pure (77,000 cycles x 1.6) gives about
+/// 31 turns a second on the starting grid, so the pictures are paced to 30 a second (half the Deck's 60 Hz).
+/// `SR_FRAME_HZ` sets another rate (tests; 0 = unpaced).
+fn pace() {
+    use std::cell::Cell;
+    use std::time::{Duration, Instant};
+    static HZ: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    let hz = *HZ.get_or_init(|| std::env::var("SR_FRAME_HZ").ok().and_then(|v| v.parse().ok()).unwrap_or(FRAME_HZ));
+    if hz <= 0.0 {
+        return;
+    }
+    thread_local! { static NEXT: Cell<Option<Instant>> = const { Cell::new(None) }; }
+    NEXT.with(|next| {
+        let now = Instant::now();
+        // behind by more than a few frames (loading, a pause): start again from now
+        let base = next.get().filter(|d| now.saturating_duration_since(*d) < Duration::from_millis(100)).unwrap_or(now);
+        let deadline = base + Duration::from_secs_f64(1.0 / hz);
+        next.set(Some(deadline));
+        if deadline > now {
+            std::thread::sleep(deadline - now);
+        }
+    });
+}
+
+/// A finished picture is in the VESA window: shown, and the cooperative timer served (the frame's ticks and
+/// keys).
+fn present(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
+    pace();
+    super::s2_soft::note_tick_frame();
+    if crate::time::cooperative_timer() {
+        if let Some(s) = m.sched.as_ref() {
+            s.cooperative_frame();
+        }
+    }
+    crate::vga::frame();
+    crate::stop_point(m);
+    HookResult::Resume(tramp)
+}

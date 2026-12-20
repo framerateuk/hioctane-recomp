@@ -58,6 +58,20 @@ impl GamePort {
         self.connected.store(connected, Ordering::Relaxed);
     }
 
+    /// Axis `axis` in game units (-1023..1023), 0 while no controller is connected.
+    pub fn axis(&self, axis: usize) -> i32 {
+        if self.connected.load(Ordering::Relaxed) { self.axes[axis].load(Ordering::Relaxed) } else { 0 }
+    }
+
+    /// Buttons held (bit n = button n+1).
+    pub fn pressed(&self) -> u32 {
+        self.buttons()
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
+    }
+
     fn count(&self, axis: usize) -> u32 {
         // a disconnected controller reads as a centered joystick, never as a timeout
         // (which the game would take as full deflection)

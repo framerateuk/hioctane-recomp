@@ -15,8 +15,15 @@ impl Dpmi {
         self.blocks.values().copied().collect()
     }
 
-    fn free_bytes(&self) -> u32 {
-        self.blocks.values().fold(REPORTED_FREE, |remaining, &(_, size)| remaining.saturating_sub(size))
+    pub(crate) fn free_bytes(&self) -> u32 {
+        let total = reported_free().saturating_add(self.granted);
+        self.blocks.values().fold(total, |remaining, &(_, size)| remaining.saturating_sub(size))
+    }
+
+    /// Adds `bytes` to the memory budget: memory a game set aside and gave back after taking all the rest
+    /// (Hi-Octane: a DOS block its C library's heap lives on afterwards).
+    pub fn grant(&mut self, bytes: u32) {
+        self.granted = self.granted.saturating_add(bytes);
     }
 }
 
@@ -25,13 +32,30 @@ pub struct Dpmi {
     /// handle -> (linear address, size)
     blocks: HashMap<u32, (u32, u32)>,
     next_handle: u32,
+    /// Added to the budget by `grant`.
+    granted: u32,
     /// Real-mode callbacks: fake real-mode address -> (pm selector, pm offset, rm struct)
     pub callbacks: Vec<(u16, u32, u32)>,
 }
 
 /// Total memory reported to the game. The original checks for "16 Mb version" vs
-/// "enhanced memory version"; a generous figure selects the latter.
-const REPORTED_FREE: u32 = 256 * 1024 * 1024;
+/// "enhanced memory version"; a generous figure selects the latter. A profile may set its own (`set_budget_mb`:
+/// a game that takes all it is offered); `SR_DPMI_MB` overrides both (tests).
+fn reported_free() -> u32 {
+    static MB: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    let env = *MB.get_or_init(|| std::env::var("SR_DPMI_MB").ok().and_then(|v| v.parse().ok()));
+    env.unwrap_or_else(|| match BUDGET_MB.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => 256,
+        mb => mb,
+    }) * 1024 * 1024
+}
+
+static BUDGET_MB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The memory reported to the game, in MB (default 256).
+pub fn set_budget_mb(mb: u32) {
+    BUDGET_MB.store(mb, std::sync::atomic::Ordering::Relaxed);
+}
 
 fn get_cx_dx(c: &CONTEXT) -> u32 {
     (c.cx() as u32) << 16 | c.dx() as u32
@@ -246,7 +270,7 @@ pub fn int31(m: &mut Machine, c: &mut CONTEXT) -> Result<(), String> {
         0x0500 => {
             let free = m.dpmi.free_bytes();
             let pages = free / 4096;
-            let info: [u32; 12] = [free, pages, pages, pages * 2, pages, pages, REPORTED_FREE / 4096 * 2, pages, REPORTED_FREE / 4096 * 2, u32::MAX, u32::MAX, u32::MAX];
+            let info: [u32; 12] = [free, pages, pages, pages * 2, pages, pages, reported_free() / 4096 * 2, pages, reported_free() / 4096 * 2, u32::MAX, u32::MAX, u32::MAX];
             unsafe {
                 for (i, v) in info.iter().enumerate() {
                     mem::wr32(c.edi() + i as u32 * 4, *v);
@@ -259,6 +283,7 @@ pub fn int31(m: &mut Machine, c: &mut CONTEXT) -> Result<(), String> {
             // The race loader probes the largest block. Letting it reserve beyond the
             // DOS memory budget makes it probe gigabytes of host address space on Wine.
             if size > m.dpmi.free_bytes() {
+                crate::debug!("DPMI: allocation of {size:#x} bytes refused ({:#x} left)", m.dpmi.free_bytes());
                 c.fail(0x8012);
                 return Ok(());
             }

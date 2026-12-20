@@ -256,6 +256,7 @@ fn screamer2_patch_from(path: &Path) -> Result<Vec<u8>, String> {
 /// The window's title: Screamer 2 when its program is run, else Rally.
 fn game_title(exe: &str) -> &'static str {
     let name = exe.rsplit(['\\', '/']).next().unwrap_or(exe);
+    if name.eq_ignore_ascii_case("HIOCTANE.EXE") { return "Hi-Octane"; }
     if name.len() >= 5 && name[..5].eq_ignore_ascii_case("START") { return "Screamer"; }
     if SCREAMER2 || (name.len() >= 2 && name[..2].eq_ignore_ascii_case("S2")) { "Screamer 2" } else { "Screamer Rally" }
 }
@@ -266,6 +267,9 @@ fn prepare_install(c_root: &Path, game: &Path, controller: bool) -> Result<sr_in
     let sr = c_root.join("SR");
     let cfg_dir = sr.join("CONFIG");
     std::fs::create_dir_all(&cfg_dir).map_err(|e| e.to_string())?;
+    if is_hioctane(game) {
+        return prepare_hioctane(c_root);
+    }
     if is_screamer1(game) {
         return prepare_screamer1(&sr, game, controller);
     }
@@ -302,6 +306,69 @@ fn prepare_install(c_root: &Path, game: &Path, controller: bool) -> Result<sr_in
     }
     std::fs::write(&setup, &s).map_err(|e| e.to_string())?;
     Ok(keys)
+}
+
+/// Hi-Octane (Bullfrog, 1995) in `game`: the CD's folders with the Revised Edition's files over them
+/// (`MAPS\`, `DATA\TMAPS.DAT`, `HIOCTANE.EXE`).
+fn is_hioctane(game: &Path) -> bool {
+    game.join("MAPS").is_dir() && game.join("DATA").join("TMAPS.DAT").is_file() && game.join("HIOCTANE.EXE").is_file()
+}
+
+/// Hi-Octane's sound settings, which its SETSOUND program would write to `C:\HIOCTANE.CD\SOUND`: Miles' `DIG.INI`
+/// and `MDI.INI` with the driver `None` (no sound yet: the Miles drivers are real-mode code). Without them the game
+/// probes the drivers itself. Every line ends in CRLF: Miles' reader trims line ends but skips a last line that
+/// has none (it stops at end of file).
+/// Hi-Octane's controller, as the DOSBox Pure map (`games/dos/Hi Octane/tools_padmap.py`): the game's analog
+/// joystick (port 201h) steers on the left stick, the triggers are its Y axis (right = accelerate, left =
+/// decelerate), A / B / X its buttons 1 / 2 / 3 (minigun, missile, booster). The dead zones and curves stay the
+/// player's; the game's own thresholds apply (no Rally dead-zone lift).
+fn hioctane_pad(player: &sr_input::PadSettings) -> sr_input::PadSettings {
+    use sr_input::{Source, Stick};
+    sr_input::PadSettings {
+        compensate_game_dead_zone: false,
+        steer: vec![Source::Axis(Stick::LX)],
+        accelerate: vec![Source::RightTrigger],
+        brake: vec![Source::LeftTrigger],
+        gear_up: vec![Source::Button(0x1000)],
+        gear_down: vec![Source::Button(0x2000)],
+        button3: vec![Source::Button(0x4000)],
+        camera: Vec::new(),
+        mirror: Vec::new(),
+        autopilot: Vec::new(),
+        ..player.clone()
+    }
+}
+
+/// Hi-Octane's keys on the controller (the rest of the DOSBox map): the weapons' keys too (Z / X / C, so they
+/// work whichever input the game listens to), Y = P (pause), the right stick = the views (up 1 cockpit, right 2
+/// near, down 3 medium, left 4 far), Start = Enter, View = Esc, the D-pad = the arrows (menus).
+fn hioctane_keys() -> Vec<(sr_input::Source, u8, bool)> {
+    use sr_input::{Source, Stick};
+    vec![
+        (Source::Button(0x1000), 0x2c, false), // A: Z, minigun
+        (Source::Button(0x2000), 0x2d, false), // B: X, missile
+        (Source::Button(0x4000), 0x2e, false), // X: C, booster
+        (Source::Button(0x8000), 0x19, false), // Y: P, pause
+        (Source::HalfAxis(Stick::RY, true), 0x02, false),  // right stick up: 1, cockpit
+        (Source::HalfAxis(Stick::RX, true), 0x03, false),  // right: 2, chase near
+        (Source::HalfAxis(Stick::RY, false), 0x04, false), // down: 3, chase medium
+        (Source::HalfAxis(Stick::RX, false), 0x05, false), // left: 4, chase far
+        (Source::Button(0x0010), 0x1c, false), // Start: Enter
+        (Source::Button(0x0020), 0x01, false), // View: Esc
+        (Source::Button(0x0001), 0x48, true),  // D-pad: arrows
+        (Source::Button(0x0002), 0x50, true),
+        (Source::Button(0x0004), 0x4b, true),
+        (Source::Button(0x0008), 0x4d, true),
+    ]
+}
+
+fn prepare_hioctane(c_root: &Path) -> Result<sr_input::KeyboardKeys, String> {
+    let sound = c_root.join("HIOCTANE.CD").join("SOUND");
+    std::fs::create_dir_all(&sound).map_err(|e| e.to_string())?;
+    for name in ["DIG.INI", "MDI.INI"] {
+        std::fs::write(sound.join(name), b"DEVICE None\r\nDRIVER None\r\n").map_err(|e| format!("{name}: {e}"))?;
+    }
+    Ok(sr_input::KeyboardKeys::default())
 }
 
 /// Screamer (1995) installed in `game`: its `SCREAMER.CFG` and a 1328-byte `CONFIG\DEFCTRL.CFG` (Rally's
@@ -572,6 +639,24 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             }
         }
+        // a scripted controller (--pad): the input thread, its keys straight to the guest
+        let _input = script.clone().map(|script| {
+            let hioctane = is_hioctane(&disc);
+            let pad = if hioctane { hioctane_pad(&settings.pad) } else { settings.pad.clone() };
+            sr_input::start(
+                sr_input::InputConfig {
+                    pad: Arc::new(Mutex::new(pad)),
+                    keyboard: Some(keys),
+                    menu_keys: settings.menu_buttons,
+                    game_keys: hioctane.then(hioctane_keys),
+                    script: Some(script),
+                    rumble: false,
+                },
+                Box::new(|j, connected| sr_runtime::joystick::GAMEPORT.set(j.axes, j.buttons, connected)),
+                Box::new(sr_runtime::events::push_scancode),
+                Box::new(|msg| log::write(Level::Info, format_args!("input: {msg}"))),
+            )
+        });
         log::write(Level::Info, format_args!("headless: null renderer, no sound"));
         let cfg = sr_runtime::Config {
             disc,
@@ -600,7 +685,8 @@ fn main() -> ExitCode {
     let audio = sr_audio::Audio::start();
     audio.set_volumes(sr_audio::Volumes { master: settings.master_volume, music: settings.music_volume, sfx: settings.sfx_volume });
     audio.set_original_mixing(settings.original_mixing);
-    let pad = Arc::new(Mutex::new(settings.pad.clone()));
+    let hioctane = is_hioctane(&disc);
+    let pad = Arc::new(Mutex::new(if hioctane { hioctane_pad(&settings.pad) } else { settings.pad.clone() }));
     // CRT emulation: the shader library next to the program (crt-shaders.pak, generated from
     // ShaderGlass; without it the CRT tab says so) and the settings the renderer follows
     let crt_pack = match sr_crt::Pack::open(&sr_crt::pack::default_path()) {
@@ -749,7 +835,14 @@ fn main() -> ExitCode {
         }
     };
     let input = sr_input::start(
-        sr_input::InputConfig { pad: pad.clone(), keyboard: controller.then_some(keys), menu_keys: settings.menu_buttons, script, rumble: controller },
+        sr_input::InputConfig {
+            pad: pad.clone(),
+            keyboard: controller.then_some(keys),
+            menu_keys: settings.menu_buttons,
+            game_keys: hioctane.then(hioctane_keys),
+            script,
+            rumble: controller,
+        },
         Box::new(|j, connected| sr_runtime::joystick::GAMEPORT.set(j.axes, j.buttons, connected)),
         Box::new(key_event.clone()),
         Box::new(|msg| log::write(Level::Info, format_args!("input: {msg}"))),

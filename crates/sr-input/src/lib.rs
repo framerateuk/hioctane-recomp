@@ -135,6 +135,8 @@ pub struct PadSettings {
     pub brake: Vec<Source>,
     pub gear_up: Vec<Source>,
     pub gear_down: Vec<Source>,
+    /// Joystick button 3 (Hi-Octane's booster; Rally has none).
+    pub button3: Vec<Source>,
     /// Next race camera (sent as CAMERA_KEY).
     pub camera: Vec<Source>,
     /// Rear-view mirror on / off (sent as MIRROR_KEY).
@@ -159,6 +161,7 @@ impl Default for PadSettings {
             brake: vec![Source::LeftTrigger],
             gear_up: vec![Source::Button(0x0200)],
             gear_down: vec![Source::Button(0x0100)],
+            button3: Vec::new(),
             camera: vec![Source::Button(0x8000), Source::Button(0x0080)],
             mirror: vec![Source::Button(0x4000)],
             autopilot: vec![Source::Button(0x0040)],
@@ -278,7 +281,11 @@ pub fn map(p: &PadState, cfg: &PadSettings, keys: Option<(&KeyboardKeys, &[bool;
         gear_down |= d(k.gear_down);
     }
     let c = cfg.compensate_game_dead_zone;
-    Joystick { axes: [to_game(steer, c), to_game(accel, c), 0, to_game(brake, c)], buttons: gear_up as u32 | (gear_down as u32) << 1 }
+    let button3 = strongest(p, &cfg.button3, cfg) >= 0.5;
+    Joystick {
+        axes: [to_game(steer, c), to_game(accel, c), 0, to_game(brake, c)],
+        buttons: gear_up as u32 | (gear_down as u32) << 1 | (button3 as u32) << 2,
+    }
 }
 
 /// Controller buttons that act as keys (menus, pause), sent as PC scancodes.
@@ -344,6 +351,9 @@ pub struct InputConfig {
     pub keyboard: Option<KeyboardKeys>,
     /// Send D-pad / face buttons as menu keys.
     pub menu_keys: bool,
+    /// A game's own controller keys (Hi-Octane): each source held (>= half way) holds the key, PC make code and
+    /// extended flag. Replaces the menu keys (`MENU_KEYS`) when given.
+    pub game_keys: Option<Vec<(Source, u8, bool)>>,
     /// Scripted controller instead of XInput (tests): see [`script`].
     pub script: Option<script::Script>,
     /// Vibration allowed (controller mode; a keyboard player's pad stays still).
@@ -434,20 +444,27 @@ fn run(cfg: InputConfig, kb: Arc<KeyboardState>, joy: JoystickSink, keys: KeySin
             keys(AUTOPILOT_KEY);
         }
         autopilot_down = autopilot;
-        if cfg.menu_keys {
-            for &(_, code, ext) in MENU_KEYS {
-                // several buttons may share a key: it is down while any of them is
-                let is = MENU_KEYS.iter().any(|&(b, c, _)| c == code && p.buttons & b != 0);
-                if is != menu_down[code as usize] {
-                    menu_down[code as usize] = is;
-                    let sc = if is { code } else { code | 0x80 };
-                    if ext {
-                        keys(0xe0);
-                        kb.scancode(0xe0);
-                    }
-                    keys(sc);
-                    kb.scancode(sc);
+        let menu: Vec<(Source, u8, bool)>;
+        let key_list: &[(Source, u8, bool)] = match &cfg.game_keys {
+            Some(list) => list,
+            None if cfg.menu_keys => {
+                menu = MENU_KEYS.iter().map(|&(b, c, e)| (Source::Button(b), c, e)).collect();
+                &menu
+            }
+            None => &[],
+        };
+        for &(_, code, ext) in key_list {
+            // several sources may share a key: it is down while any of them is
+            let is = key_list.iter().any(|&(src, c, _)| c == code && source_value(&p, src, &pad) >= 0.5);
+            if is != menu_down[code as usize] {
+                menu_down[code as usize] = is;
+                let sc = if is { code } else { code | 0x80 };
+                if ext {
+                    keys(0xe0);
+                    kb.scancode(0xe0);
                 }
+                keys(sc);
+                kb.scancode(sc);
             }
         }
         timer.wait(PERIOD);

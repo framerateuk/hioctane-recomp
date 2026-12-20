@@ -4,6 +4,7 @@
 //! replace hardware-facing library code. Every hook re-checks the original bytes at its
 //! address before patching, so a wrong profile can never patch the wrong code.
 
+mod hioctane;
 mod s2_3dfx;
 mod s2_soft;
 mod screamer;
@@ -70,6 +71,13 @@ pub static PROFILES: &[Profile] = &[
         name: "Screamer, software, high resolution (STARTH.EXE)",
         sha256: "1246afc95463f96598d5fee764fc99c847b6d3e0bf8ca2268bd362c664bb28a3",
         install: screamer::install_starth,
+    },
+    Profile {
+        // Hi-Octane (Bullfrog, 1995), the Revised Edition's program (EXEC\HIOCTANE.EXE, 23 Oct 1995), unpatched;
+        // software-drawn, Miles AIL 3 sound (games/windows/Hi Octane Recomp)
+        name: "Hi-Octane, Revised Edition (HIOCTANE.EXE)",
+        sha256: "caf73b8023b677b1f89103a907e8386c459ee4d83899ef8d1bec040066a1ce5c",
+        install: hioctane::install,
     },
 ];
 

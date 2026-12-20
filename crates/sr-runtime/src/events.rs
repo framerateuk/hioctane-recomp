@@ -373,7 +373,7 @@ impl Scheduler {
             let mut anchor = now;
             if let Some((previous, delivered)) = last.get() {
                 if ticks == delivered {
-                    let period = Duration::from_secs_f64(1.0 / HMI_BASE_HZ);
+                    let period = Duration::from_secs_f64(1.0 / self.base_hz);
                     let elapsed = now.duration_since(previous).min(Duration::from_millis(100));
                     let due = (elapsed.as_nanos() / period.as_nanos()) as u32;
                     if due > 0 {
