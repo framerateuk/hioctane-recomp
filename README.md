@@ -153,4 +153,8 @@ The code is released under the **GNU General Public License v3.0** ([LICENSE](LI
 - **Cyberbonzo**, for the [Proton fixes](https://github.com/Cyberbonzo/ScreamerRally-Recomp)
   that make it run on the Steam Deck.
 - **mausimus**, for ShaderGlass, and the libretro shader authors (CRT emulation).
+- **Nuke.YKT**, for [Nuked OPL3](https://github.com/nukeykt/Nuked-OPL3) (LGPL-2.1+, in `crates/sr-miles/csrc`):
+  the FM chip under Hi-Octane's music.
+- The **swfans** [Syndicate Wars port](https://github.com/swfans/swars) (GPL-3.0+), whose rewrite of Miles AIL 3's
+  XMIDI sequencer (`bfsoundlib`) is the base of `crates/sr-miles/src/xmidi.rs`.
 - The Screamer 2 work was developed with [Claude Code](https://claude.com/claude-code).

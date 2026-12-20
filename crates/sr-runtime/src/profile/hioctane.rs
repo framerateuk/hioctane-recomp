@@ -10,8 +10,9 @@
 //! * the picture: shown at the end of the back buffer's copy to the screen (320x200 `5c548`; 640x480 `5d8cc`,
 //!   five 64 KB banks), and at the retrace wait (`5c4e4`: the palette fades and some menus);
 //! * the keyboard: the game's own int 9 handler (`4e660`), delivered by the scheduler as for Rally;
-//! * sound off: the launcher writes `C:\HIOCTANE.CD\SOUND\DIG.INI` and `MDI.INI` with the driver `None`,
-//!   so no Miles driver is loaded (they are real-mode code, called through int 66h).
+//! * sound: Miles AIL's functions replaced (`crate::miles`): samples on the mixer, the XMIDI music through the
+//!   game's FM driver in an interpreter. The launcher removes `C:\HIOCTANE.CD\SOUND\DIG.INI` and `MDI.INI` so
+//!   the game looks for its drivers as on DOS (`SR_MILES=0`: silent, both INIs say `None`).
 
 use crate::Machine;
 use crate::cpu::HookFrame;
@@ -96,6 +97,10 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
     m.install_observer("screen copy done (640x480)", 0x5d95c, present)?;
 
     super::strt3fx::install_observers(m);
+
+    if std::env::var("SR_MILES").as_deref() != Ok("0") {
+        crate::miles::install(m)?;
+    }
 
     // The palette (`5c500`: mask, then 768 bytes to 3c9h one port write at a time, a trap each): all at once.
     // `push ebx / push ebp / mov ebp, esp / mov al, 0ffh`

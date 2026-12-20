@@ -23,6 +23,7 @@ pub mod hooks;
 pub mod interp;
 pub mod joystick;
 pub mod lod;
+pub mod miles;
 pub mod log;
 pub mod pacing;
 /// The road's line (the computer's cars' line round the track).

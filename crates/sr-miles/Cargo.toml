@@ -1,0 +1,10 @@
+[package]
+name = "sr-miles"
+description = "Miles AIL 3 music: the XMIDI sequencer, a real-mode interpreter for the game's own .MDI driver, and an OPL3 (Nuked OPL3)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[build-dependencies]
+cc = "1"

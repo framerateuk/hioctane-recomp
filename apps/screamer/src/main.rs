@@ -365,8 +365,15 @@ fn hioctane_keys() -> Vec<(sr_input::Source, u8, bool)> {
 fn prepare_hioctane(c_root: &Path) -> Result<sr_input::KeyboardKeys, String> {
     let sound = c_root.join("HIOCTANE.CD").join("SOUND");
     std::fs::create_dir_all(&sound).map_err(|e| e.to_string())?;
+    // The runtime replaces Miles' functions (`sr_runtime::miles`): no INIs, so the game tries its driver files as on
+    // DOS with no setup run (the DOSBox package). `SR_MILES=0`: silent, the drivers `None`.
+    let silent = std::env::var("SR_MILES").as_deref() == Ok("0");
     for name in ["DIG.INI", "MDI.INI"] {
-        std::fs::write(sound.join(name), b"DEVICE None\r\nDRIVER None\r\n").map_err(|e| format!("{name}: {e}"))?;
+        if silent {
+            std::fs::write(sound.join(name), b"DEVICE None\r\nDRIVER None\r\n").map_err(|e| format!("{name}: {e}"))?;
+        } else if sound.join(name).exists() {
+            std::fs::remove_file(sound.join(name)).map_err(|e| format!("{name}: {e}"))?;
+        }
     }
     Ok(sr_input::KeyboardKeys::default())
 }
@@ -657,7 +664,9 @@ fn main() -> ExitCode {
                 Box::new(|msg| log::write(Level::Info, format_args!("input: {msg}"))),
             )
         });
-        log::write(Level::Info, format_args!("headless: null renderer, no sound"));
+        // SR_HEADLESS_AUDIO=1: the mixer runs (on its own clock with no device), for SR_AUDIO_CAPTURE
+        let audio = std::env::var_os("SR_HEADLESS_AUDIO").is_some().then(sr_audio::Audio::start);
+        log::write(Level::Info, format_args!("headless: null renderer, {}", if audio.is_some() { "sound mixed" } else { "no sound" }));
         let cfg = sr_runtime::Config {
             disc,
             cd,
@@ -666,7 +675,7 @@ fn main() -> ExitCode {
             env: Vec::new(),
             run_for: args.seconds.map(std::time::Duration::from_secs_f64),
             backend: None,
-            audio: None,
+            audio,
             options: sr_runtime::GameOptions {
                 draw_distance: sr_runtime::widescreen::MAX_DRAW_DISTANCE,
                 unlock_all: settings.unlock_all,
