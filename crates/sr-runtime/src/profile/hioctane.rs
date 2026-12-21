@@ -38,11 +38,20 @@ const MENU_HZ: f64 = 40.0;
 /// The world pass (`26b40`): a race picture (paced to the game speed); pictures without it are menus.
 const WORLD_PASS: u32 = 0x26b40;
 static WORLD_DRAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// The last picture was a race's (a world drawn for it); else a menu (or a race's pause).
+static IN_RACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A race is on screen (the controller's buttons are the craft's; in the menus they are keys only).
+pub fn in_race() -> bool {
+    IN_RACE.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 pub fn install(m: &mut Machine) -> Result<(), String> {
     m.core_only = true;
     // the 60 fps setting: the native view's in-between frames (`hioctane_scene`, `vga::frame_until`)
     crate::interp::set_enabled(m.options.interpolate);
+    // the controller's "next view" (Y)
+    crate::camera::install_hioctane(m);
     use super::strt3fx::{CSTART_BYTES, cstart_dos4g};
     m.install_hook_arg("cstart: DOS/4GW environment setup", CSTART_AT, CSTART_BYTES, cstart_dos4g, CSTART)?;
 
@@ -222,7 +231,10 @@ fn gameport_timing(m: &mut Machine, f: &mut HookFrame, done: u32) -> HookResult 
         crate::mem::wr32(f.ebp.wrapping_sub(0x10), rest);
         crate::mem::wr32(f.ebp.wrapping_sub(0x0c), rest);
     }
-    f.eax = (!GAMEPORT.pressed() & 0xf) << 4;
+    // the menus confirm with button 1 (the minigun, X) as with Enter: there the buttons are not shown to the game,
+    // the controller's keys drive the menus (A = Enter, Menu = Esc; tested 21 Dec 2026)
+    let buttons = if in_race() { GAMEPORT.pressed() } else { 0 };
+    f.eax = (!buttons & 0xf) << 4;
     f.ecx = 10_000 - x.max(y).max(rest).min(9_999);
     HookResult::Resume(m.img.link(done))
 }
@@ -253,6 +265,7 @@ fn pace() -> Option<(std::time::Instant, std::time::Duration)> {
     use std::time::{Duration, Instant};
     static FORCED: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
     let race = WORLD_DRAWN.swap(false, std::sync::atomic::Ordering::Relaxed);
+    IN_RACE.store(race, std::sync::atomic::Ordering::Relaxed);
     let hz = FORCED.get_or_init(|| std::env::var("SR_FRAME_HZ").ok().and_then(|v| v.parse().ok())).unwrap_or_else(|| match crate::pacing::game_hz() {
         _ if !race => MENU_HZ,
         0 => FRAME_HZ,

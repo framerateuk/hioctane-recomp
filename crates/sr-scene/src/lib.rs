@@ -634,6 +634,9 @@ pub struct BackingResults {
 pub struct FrameMesh {
     pub origin: [f64; 3],
     pub mesh: Mesh,
+    /// Scenery built each frame (Hi-Octane's track): drawn as the static scene's surfaces are, so decals
+    /// (`Layer::Decal`) are pulled over it; else a moving object's (decals tested by their own depth).
+    pub scenery: bool,
 }
 
 /// One drawing of the world with one camera.

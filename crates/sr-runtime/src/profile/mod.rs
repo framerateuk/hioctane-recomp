@@ -4,7 +4,7 @@
 //! replace hardware-facing library code. Every hook re-checks the original bytes at its
 //! address before patching, so a wrong profile can never patch the wrong code.
 
-mod hioctane;
+pub mod hioctane;
 mod hioctane_intro;
 mod hioctane_scene;
 mod hioctane_sprites;

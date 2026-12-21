@@ -695,7 +695,7 @@ fn animation_picks_the_frame_per_instance() {
             Instance { phase: 100, ..Instance::new(1, Transform::at([-250.0, 300.0, 1000.0])) },   // env -> 3
             Instance { phase: -5, ..Instance::new(0, Transform::at([100.0, 300.0, 1000.0])) },     // clock -> 2
         ],
-        meshes: vec![FrameMesh { origin: [450.0, 300.0, 1000.0], mesh: quad(0) }], // clock -> 2
+        meshes: vec![FrameMesh { origin: [450.0, 300.0, 1000.0], mesh: quad(0), scenery: false }], // clock -> 2
         ..Default::default()
     };
     h.clear([0.0; 4]);
@@ -1348,7 +1348,7 @@ fn lookup_reads_the_shade_table_by_index_and_row() {
     let quad = square(0, 0.0, 0.0, 0.0, 4000.0, [42, 0, 0, 255]);
     let mut v = view();
     v.fog = Some(Fog::linear(0x00ff00, 100.0, 200.0));
-    let frame = FrameData { views: vec![v], meshes: vec![FrameMesh { origin: [0.0, 0.0, 1000.0], mesh: quad }], ..Default::default() };
+    let frame = FrameData { views: vec![v], meshes: vec![FrameMesh { origin: [0.0, 0.0, 1000.0], mesh: quad, scenery: false }], ..Default::default() };
     h.clear([0.0; 4]);
     h.native(&scene, &frame, 0.0);
     let c = h.colors();
@@ -1384,7 +1384,7 @@ fn lookup_sprites_update_blend_and_have_holes() {
     let draw = |mat: u32, alpha: u8, updates: Vec<TextureUpdate>| {
         let mut quad = square(mat, 0.0, 0.0, 0.0, 4000.0, [42, 0, 0, alpha]);
         quad.ranges[0].material = mat;
-        let frame = FrameData { views: vec![v.clone()], meshes: vec![FrameMesh { origin: [0.0, 0.0, 1000.0], mesh: quad }], texture_updates: updates, ..Default::default() };
+        let frame = FrameData { views: vec![v.clone()], meshes: vec![FrameMesh { origin: [0.0, 0.0, 1000.0], mesh: quad, scenery: false }], texture_updates: updates, ..Default::default() };
         h.clear([0.0; 4]);
         h.native(&scene, &frame, 0.0);
         h.colors()
@@ -1432,7 +1432,7 @@ fn lookup_filters_after_the_table() {
     // row 0; the tables only have columns 0 and 1: index 70 -> layer 1 column 6 is out of range: use 64 and 193
     let scene = SceneData { textures: { let mut t = scene.textures; t[4].pixels = vec![64, 193]; t }, ..scene };
     let quad = square(0, 0.0, 0.0, 0.0, 4000.0, [0, 0, 0, 255]);
-    let frame = FrameData { views: vec![view()], meshes: vec![FrameMesh { origin: [0.0, 0.0, 1000.0], mesh: quad }], ..Default::default() };
+    let frame = FrameData { views: vec![view()], meshes: vec![FrameMesh { origin: [0.0, 0.0, 1000.0], mesh: quad, scenery: false }], ..Default::default() };
     h.clear([0.0; 4]);
     h.native(&scene, &frame, 0.0);
     let c = h.colors();

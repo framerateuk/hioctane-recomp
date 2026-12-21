@@ -378,7 +378,7 @@ struct FrameState {
     /// Frame-space bounding sphere of each dynamic instance.
     dyn_bounds: Vec<Sphere>,
     /// Per frame mesh: its ranges in the frame buffers and bounds (frame space).
-    frame_meshes: Vec<(Vec<FlatRange>, Sphere)>,
+    frame_meshes: Vec<(Vec<FlatRange>, Sphere, bool)>,
     /// Per chunk: some static instance in it is not faded out (empty = all).
     chunk_live: Vec<bool>,
     /// Static fades given this frame (0 = none: all drawn).
@@ -1169,7 +1169,7 @@ impl NativeRenderer {
             let mut b = prepare::bounds(fm.mesh.vertices.iter().map(|v| v.pos));
             let o = rel(fm.origin);
             b.center = [b.center[0] + o[0], b.center[1] + o[1], b.center[2] + o[2]];
-            frame_meshes.push((ranges, b));
+            frame_meshes.push((ranges, b, fm.scenery));
         }
         // static fades: four per uint; chunks whose statics are all faded out are skipped
         let fades = frame.static_fade.len().min(prepare::STATIC_BIT as usize - 1);
@@ -1449,7 +1449,7 @@ impl NativeRenderer {
         }
         self.last.instances_visible = inst_visible;
         // the frame's own geometry
-        for (mi, (ranges, b)) in self.frame.frame_meshes.iter().enumerate() {
+        for (mi, (ranges, b, scenery)) in self.frame.frame_meshes.iter().enumerate() {
             let v = to_view(b.center);
             if !prepare::sphere_visible(&setup.planes, v, b.radius) {
                 continue;
@@ -1458,7 +1458,7 @@ impl NativeRenderer {
                 let batch = sc.mat_batch[fr.material as usize];
                 let reflect = sc.mat_reflect.get(fr.material as usize).copied().unwrap_or(false);
                 let order = ORDER_FRAME + mi as u32 * 64 + ri.min(63) as u32;
-                items.push(Item { batch, frame_geo: true, start: fr.start, count: fr.count, inst_start: 0, inst_count: 1, dist: v[2], order, dynamic: true, reflect, spass: 0, place: 0 });
+                items.push(Item { batch, frame_geo: true, start: fr.start, count: fr.count, inst_start: 0, inst_count: 1, dist: v[2], order, dynamic: !scenery, reflect, spass: 0, place: 0 });
             }
         }
         // order: sky, opaque by state, moving instances' blended surfaces and decals as

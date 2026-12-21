@@ -20,6 +20,37 @@ const VIEWS: [(u32, u8); 4] = [(2, 0x3b), (4, 0x3c), (6, 0x3d), (3, 0x3e)];
 /// Run-time address of the player view table (0 until the game is loaded).
 static TABLE: AtomicU32 = AtomicU32::new(0);
 
+/// Hi-Octane: the race records' pointer (B92F8h) and the local player's number (BBC8Eh), run-time addresses.
+static HIO_RACE: AtomicU32 = AtomicU32::new(0);
+static HIO_PLAYER: AtomicU32 = AtomicU32::new(0);
+
+/// Hi-Octane's views: keys 1-4 queue the command "set view" (type 1Eh, `36373`), which writes 0-3 to the word at
+/// +929h of the player's craft record (`[B92F8h] + 226E4h + 958h * player`). No key steps through them.
+pub fn install_hioctane(m: &crate::Machine) {
+    HIO_RACE.store(m.img.link(0xb92f8), Ordering::Relaxed);
+    HIO_PLAYER.store(m.img.link(0xbbc8e), Ordering::Relaxed);
+}
+
+/// Hi-Octane: the key (scancode of 1-4) that selects the view after the player's current one (the cockpit, then
+/// the chase cameras near to far, round again); None when the game is not loaded.
+pub fn hioctane_next_view_key() -> Option<u8> {
+    let (race, player) = (HIO_RACE.load(Ordering::Relaxed), HIO_PLAYER.load(Ordering::Relaxed));
+    if race == 0 || !crate::profile::hioctane::in_race() || !mem::readable(race, 4) || !mem::readable(player, 4) {
+        return None;
+    }
+    let base = unsafe { mem::rd32(race) };
+    let p = unsafe { mem::rd32(player) };
+    if base == 0 || p >= 8 {
+        return None;
+    }
+    let at = base.wrapping_add(0x226e4 + 0x958 * p + 0x929);
+    if !mem::readable(at, 2) {
+        return None;
+    }
+    let view = unsafe { std::ptr::read_unaligned(at as usize as *const u16) } as u8;
+    Some(0x02 + if view < 3 { view + 1 } else { 0 })
+}
+
 pub fn install(m: &crate::Machine) {
     TABLE.store(m.img.link(PLAYER_VIEWS), Ordering::Relaxed);
 }

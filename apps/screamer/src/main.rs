@@ -20,6 +20,7 @@ mod display;
 mod firstrun;
 mod keyscript;
 mod language;
+mod dosmem;
 mod launcher;
 mod menu;
 mod settings;
@@ -140,6 +141,12 @@ fn parse_args() -> Result<Args, String> {
             }
             _ => return Err(format!("unknown argument {k}")),
         }
+    }
+    // no game named, Hi-Octane beside the program (`HIOCTANE\`, as in the package): that (a Windows double-click;
+    // the Deck's launch script names it)
+    if a.folder.is_none() && a.disc.is_none() && is_hioctane(&exe_dir.join("HIOCTANE")) {
+        a.folder = Some(exe_dir.join("HIOCTANE"));
+        a.exe = "HIOCTANE.EXE".into();
     }
     Ok(a)
 }
@@ -320,8 +327,8 @@ fn is_hioctane(game: &Path) -> bool {
 /// has none (it stops at end of file).
 /// Hi-Octane's controller, as the DOSBox Pure map (`games/dos/Hi Octane/tools_padmap.py`): the game's analog
 /// joystick (port 201h) steers on the left stick, the triggers are its Y axis (right = accelerate, left =
-/// decelerate), A / B / X its buttons 1 / 2 / 3 (minigun, missile, booster). The dead zones and curves stay the
-/// player's; the game's own thresholds apply (no Rally dead-zone lift).
+/// decelerate), X / B / A its buttons 1 / 2 / 3 (minigun, missile, booster: tested 21 Dec 2026), Y the next view. The
+/// dead zones and curves stay the player's; the game's own thresholds apply (no Rally dead-zone lift).
 fn hioctane_pad(player: &sr_input::PadSettings) -> sr_input::PadSettings {
     use sr_input::{Source, Stick};
     sr_input::PadSettings {
@@ -329,10 +336,10 @@ fn hioctane_pad(player: &sr_input::PadSettings) -> sr_input::PadSettings {
         steer: vec![Source::Axis(Stick::LX)],
         accelerate: vec![Source::RightTrigger],
         brake: vec![Source::LeftTrigger],
-        gear_up: vec![Source::Button(0x1000)],
+        gear_up: vec![Source::Button(0x4000)],
         gear_down: vec![Source::Button(0x2000)],
-        button3: vec![Source::Button(0x4000)],
-        camera: Vec::new(),
+        button3: vec![Source::Button(0x1000)],
+        camera: vec![Source::Button(0x8000)],
         mirror: Vec::new(),
         autopilot: Vec::new(),
         ..player.clone()
@@ -340,22 +347,29 @@ fn hioctane_pad(player: &sr_input::PadSettings) -> sr_input::PadSettings {
 }
 
 /// Hi-Octane's keys on the controller (the rest of the DOSBox map): the weapons' keys too (Z / X / C, so they
-/// work whichever input the game listens to), Y = P (pause), the right stick = the views (up 1 cockpit, right 2
-/// near, down 3 medium, left 4 far), Start = Enter, View = F12 (the settings, as in Screamer), the right stick's click
-/// = Esc, the D-pad = the arrows (menus), LB / RB = Page Up / Down (the settings' tabs). (For now, until the
+/// work whichever input the game listens to), A = Enter too (the menus' confirm: in the menus the game does not see
+/// the joystick buttons, `hioctane::gameport_timing`; the races do not use Enter), B = Esc in the menus (back),
+/// Menu = Esc (tested 21 Dec 2026),
+/// the left stick's click = P (pause), the right stick = the views (up 1 cockpit, right 2 near, down 3 medium, left 4
+/// far), View = F12 (the settings, as in Screamer), the right stick's click = Esc too, the D-pad = the arrows (menus), LB / RB = Page Up / Down (the settings' tabs). (For now, until the
 /// controls are remapped.)
+/// The controller's B in Hi-Octane, a code of its own (no key has it): X (missile) in a race, Esc in the menus
+/// (`key_event`).
+const HIO_B_KEY: u8 = 0x7b;
+
 fn hioctane_keys() -> Vec<(sr_input::Source, u8, bool)> {
     use sr_input::{Source, Stick};
     vec![
-        (Source::Button(0x1000), 0x2c, false), // A: Z, minigun
-        (Source::Button(0x2000), 0x2d, false), // B: X, missile
-        (Source::Button(0x4000), 0x2e, false), // X: C, booster
-        (Source::Button(0x8000), 0x19, false), // Y: P, pause
+        (Source::Button(0x4000), 0x2c, false), // X: Z, minigun
+        (Source::Button(0x2000), HIO_B_KEY, false), // B: X, missile (in the menus Esc, back)
+        (Source::Button(0x1000), 0x2e, false), // A: C, booster
+        (Source::Button(0x1000), 0x1c, false), // A: Enter, the menus' confirm
+        (Source::Button(0x0040), 0x19, false), // left stick click: P, pause (Y: the next view, `hioctane_pad`)
         (Source::HalfAxis(Stick::RY, true), 0x02, false),  // right stick up: 1, cockpit
         (Source::HalfAxis(Stick::RX, true), 0x03, false),  // right: 2, chase near
         (Source::HalfAxis(Stick::RY, false), 0x04, false), // down: 3, chase medium
         (Source::HalfAxis(Stick::RX, false), 0x05, false), // left: 4, chase far
-        (Source::Button(0x0010), 0x1c, false), // Start: Enter
+        (Source::Button(0x0010), 0x01, false), // Menu: Esc
         (Source::Button(0x0020), 0x58, false), // View: F12, the settings (as Screamer's)
         (Source::Button(0x0080), 0x01, false), // right stick click: Esc
         (Source::Button(0x0100), 0x49, true),  // LB: Page Up, the settings' tabs
@@ -547,6 +561,13 @@ fn note_alloc_failure(size: usize, align: usize) {
 }
 
 fn main() -> ExitCode {
+    // The games' timing (the frame timer, the menus' waits, 60 fps) is built on the cooperative timer: without it
+    // Screamer crawled under Wine (62 frames in 40 s) and crashed to the desktop on Windows. On always, not only by
+    // the Deck's launch options (still overridable for tests). Set before any thread starts, and inherited by the
+    // launcher's child process.
+    if std::env::var_os("SR_COOPERATIVE_TIMER").is_none() {
+        unsafe { std::env::set_var("SR_COOPERATIVE_TIMER", "1") };
+    }
     if let Some(code) = launcher::run_as_launcher() {
         return code;
     }
@@ -560,6 +581,8 @@ fn main() -> ExitCode {
     };
     let logs = std::env::current_exe().ok().and_then(|p| p.parent().map(|d| d.join("logs"))).unwrap_or_else(|| "logs".into());
     log::init(&logs.join("runtime.log"), args.level);
+    // VGA memory and DOS memory at their true addresses, in the program's image (dosmem.rs)
+    dosmem::open();
     // no game named: Screamer 2 beside the program, if it is there
     if args.folder.is_none() && args.disc.is_none() {
         let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
@@ -801,11 +824,29 @@ fn main() -> ExitCode {
             if taken {
                 return;
             }
+            // Hi-Octane's B (HIO_B_KEY): the missile's key in a race, Esc (back) in the menus; let go as pressed
+            if sc & 0x7f == HIO_B_KEY {
+                static PRESSED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+                let k = if sc & 0x80 == 0 {
+                    let k = if sr_runtime::profile::hioctane::in_race() { 0x2d } else { 0x01 };
+                    PRESSED.store(k, std::sync::atomic::Ordering::Relaxed);
+                    k
+                } else {
+                    match PRESSED.swap(0, std::sync::atomic::Ordering::Relaxed) {
+                        0 => return,
+                        k => k | 0x80,
+                    }
+                };
+                sr_runtime::events::push_scancode(k);
+                return;
+            }
             // Next race camera: the controller's camera input, or C on the keyboard (which
             // still reaches the game: it types names). The game's own view keys F1-F4 are
             // sent in turn.
             if sc == sr_input::CAMERA_KEY || sc == 0x2e {
-                if let Some(f) = sr_runtime::camera::next_view_key() {
+                // (Hi-Octane: the controller's only; its C is the booster)
+                let hio = || if sc == sr_input::CAMERA_KEY { sr_runtime::camera::hioctane_next_view_key() } else { None };
+                if let Some(f) = sr_runtime::camera::next_view_key().or_else(hio) {
                     // held for a few frames: the game copies its key table once per frame
                     sr_runtime::events::push_scancode(f);
                     std::thread::spawn(move || {

@@ -34,7 +34,7 @@ use crate::cpu::HookFrame;
 use crate::hooks::HookResult;
 use crate::mem;
 use crate::miles;
-use crate::native::scene::{Blend, Camera, Combine, Fog, FrameData, FrameMesh, Cull, Material, Mesh, MeshRange, Mipmaps, Projection, SceneData, Sky, TexFormat, TextureData, Transparency, Vertex, View, Wrap};
+use crate::native::scene::{Blend, Camera, Combine, Fog, FrameData, FrameMesh, Cull, Layer, Material, Mesh, MeshRange, Mipmaps, Projection, SceneData, Sky, TexFormat, TextureData, Transparency, Vertex, View, Wrap};
 
 // link addresses
 const LEVEL: u32 = 0xb92f8;
@@ -149,7 +149,8 @@ fn rd8(a: u32) -> u32 {
 
 fn mode() -> Option<&'static str> {
     static M: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    M.get_or_init(|| std::env::var("SR_HIO_NATIVE").ok().filter(|v| v != "0")).as_deref()
+    // on unless SR_HIO_NATIVE=0 (the Deck's NATIVE switch file set it until 21 Dec 2026; Windows has no launch script)
+    M.get_or_init(|| Some(std::env::var("SR_HIO_NATIVE").unwrap_or_else(|_| "1".into())).filter(|v| v != "0")).as_deref()
 }
 fn fake() -> bool {
     mode() == Some("fake")
@@ -486,7 +487,7 @@ fn world_mesh(m: &Machine, b: &Built, fs: &FrameState, radius: i32) -> Option<(F
         mesh.indices.extend(is.iter().map(|&i| i + off));
         mesh.ranges.push(MeshRange { material: *mi, indices: s0..mesh.indices.len() as u32 });
     }
-    Some((FrameMesh { origin, mesh }, w.faces))
+    Some((FrameMesh { origin, mesh, scenery: true }, w.faces))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -556,6 +557,7 @@ struct Models {
     /// Sprites: depth, corners, blended, a shadow.
     sprites: Vec<(f64, [Vertex; 4], bool, bool)>,
     sprite_mats: (u32, u32),
+    shadow_mats: (u32, u32),
     /// The models drawn (60 fps: each one's vertices placed again between two steps).
     objs: Vec<Obj>,
 }
@@ -593,6 +595,7 @@ impl Models {
             focal: (fs.focal as f64).max(1.0),
             sprites: Vec::new(),
             sprite_mats: (0, 0),
+            shadow_mats: (0, 0),
             objs: Vec::new(),
         }
     }
@@ -683,12 +686,35 @@ impl Models {
             _ => 1.0,
         };
         let a = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+        let eye = |c: [f64; 2], t: f64| [(c[0] - self.centre[0]) * t / self.focal, (self.centre[1] - c[1]) * t / self.focal, t];
+        // a shadow lies on the ground: each corner where its view ray meets the level plane through the shadow's
+        // middle at the game's depth (the craft over it then hides it, tested 21 Dec 2026: drawn as a card pulled
+        // toward the camera it lay over the craft); seen too flat to meet the plane in reason, a card at its depth
+        let lying = shadow
+            .then(|| {
+                let mid = [0, 1].map(|j| corners.iter().map(|c| c[j]).sum::<f64>() / 4.0);
+                let gy = self.scene(eye(mid, z))[1] as f64;
+                let ts: Option<Vec<f64>> = corners
+                    .iter()
+                    .map(|&c| {
+                        let dy = self.scene(eye(c, 1.0))[1] as f64;
+                        let t = gy / dy;
+                        (dy.abs() > 1e-9 && t > z * 0.25 && t < z * 4.0).then_some(t)
+                    })
+                    .collect();
+                ts
+            })
+            .flatten();
         let vs: [Vertex; 4] = std::array::from_fn(|k| {
-            let [sx, sy] = corners[k];
-            let e = [(sx - self.centre[0]) * zp / self.focal, (self.centre[1] - sy) * zp / self.focal, zp];
-            Vertex { pos: self.scene(e), normal: [0.0; 3], uv: uvs[k], color: [r, r, r, a] }
+            let t = match (&lying, shadow) {
+                (Some(ts), _) => ts[k],
+                (None, true) => z,
+                _ => zp,
+            };
+            Vertex { pos: self.scene(eye(corners[k], t)), normal: [0.0; 3], uv: uvs[k], color: [r, r, r, a] }
         });
         self.sprite_mats = (st.plain, st.blend);
+        self.shadow_mats = st.shadow;
         self.sprites.push((zp, vs, blend, shadow));
         true
     }
@@ -777,6 +803,7 @@ impl Models {
         // sprites: plain ones, then the blended far to near (as the game draws them)
         self.sprites.sort_by(|a, b| a.2.cmp(&b.2).then(b.0.total_cmp(&a.0)));
         let (mut plain, mut blended) = (Vec::new(), Vec::new());
+        let (mut shadow_plain, mut shadow_blended) = (Vec::new(), Vec::new());
         let mut shadows = Vec::new();
         for (_, q, blend, shadow) in &self.sprites {
             let base = self.verts.len() as u32;
@@ -785,18 +812,31 @@ impl Models {
                 shadows.push((base..base + 4, c));
             }
             self.verts.extend_from_slice(q);
-            let list = if *blend { &mut blended } else { &mut plain };
+            let list = match (*shadow, *blend) {
+                (false, false) => &mut plain,
+                (false, true) => &mut blended,
+                (true, false) => &mut shadow_plain,
+                (true, true) => &mut shadow_blended,
+            };
             list.extend([base, base + 1, base + 2, base + 2, base + 3, base]);
         }
         let mut mesh = Mesh { vertices: self.verts, ..Default::default() };
-        for (list, mat) in [(self.opaque, self.mats.0), (self.keyed, self.mats.1), (plain, self.sprite_mats.0), (blended, self.sprite_mats.1)] {
+        let lists = [
+            (self.opaque, self.mats.0),
+            (self.keyed, self.mats.1),
+            (shadow_plain, self.shadow_mats.0),
+            (shadow_blended, self.shadow_mats.1),
+            (plain, self.sprite_mats.0),
+            (blended, self.sprite_mats.1),
+        ];
+        for (list, mat) in lists {
             if !list.is_empty() {
                 let s0 = mesh.indices.len() as u32;
                 mesh.indices.extend(list);
                 mesh.ranges.push(MeshRange { material: mat, indices: s0..mesh.indices.len() as u32 });
             }
         }
-        ModelsFrame { mesh: FrameMesh { origin: self.origin, mesh }, objs: self.objs, shadows }
+        ModelsFrame { mesh: FrameMesh { origin: self.origin, mesh, scenery: false }, objs: self.objs, shadows }
     }
 }
 
@@ -806,8 +846,14 @@ struct SpriteTex {
     tex: u32,
     plain: u32,
     blend: u32,
+    /// The same for shadows: decals over the world (pulled `SHADOW_PULL` toward the camera, so that the ground's
+    /// bumps do not cut them), over moving objects by their depth.
+    shadow: (u32, u32),
     ghost: f32,
 }
+
+/// How far shadows lying on the ground are pulled toward the camera over the world (a quarter cell).
+const SHADOW_PULL: f32 = 512.0;
 
 fn sprite_texture(m: &Machine, scene: &mut SceneData, pal: &[u32; 256]) -> Option<SpriteTex> {
     let g = m.img.link(GHOST);
@@ -843,7 +889,10 @@ fn sprite_texture(m: &Machine, scene: &mut SceneData, pal: &[u32; 256]) -> Optio
     let plain = scene.materials.len() as u32;
     scene.materials.push(Material { wrap: [Wrap::Clamp; 2], combine: Combine::Lookup { table }, ..Material::chroma_key(tex, 0) });
     scene.materials.push(Material { wrap: [Wrap::Clamp; 2], combine: Combine::Lookup { table }, transparency: Transparency::Blended(Blend::ALPHA), ..Material::opaque(tex) });
-    Some(SpriteTex { tex, plain, blend: plain + 1, ghost })
+    let decal = Layer::Decal { pull: SHADOW_PULL, stand: None };
+    scene.materials.push(Material { wrap: [Wrap::Clamp; 2], combine: Combine::Lookup { table }, layer: decal, ..Material::chroma_key(tex, 0) });
+    scene.materials.push(Material { wrap: [Wrap::Clamp; 2], combine: Combine::Lookup { table }, transparency: Transparency::Blended(Blend::ALPHA), layer: decal, ..Material::opaque(tex) });
+    Some(SpriteTex { tex, plain, blend: plain + 1, shadow: (plain + 2, plain + 3), ghost })
 }
 
 /// The sprites' texels, packed in rows (a texel apart); started over when full.
