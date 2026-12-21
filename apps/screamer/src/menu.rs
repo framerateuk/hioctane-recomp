@@ -89,7 +89,45 @@ pub fn build(s: &Settings, crt: &sr_crt::SharedCrt) -> Menu {
     build_for(s, crt, HIOCTANE.load(Relaxed))
 }
 
-/// The menu for Hi-Octane (`hioctane`: its game speed) or Screamer.
+/// Hi-Octane's Graphics tab: what its picture uses (its native renderer or its own software picture; none of
+/// Screamer Rally's Glide options).
+fn hioctane_graphics(s: &Settings) -> Vec<Row> {
+    vec![
+        section("Picture quality"),
+        top({
+            let (options, index) = crate::display::render_scale_options(s);
+            choice("render_scale", "Render scale", &options.iter().map(String::as_str).collect::<Vec<_>>(), index, crate::display::RENDER_SCALE_HINT)
+        }),
+        top(choice(
+            "filter",
+            "Texture filtering",
+            &["Sharp (nearest)", "Smooth (bilinear)"],
+            matches!(s.filter, sr_render::Filter::Bilinear) as usize,
+            "Claude Renderer: nearest keeps the original texels crisp at any resolution; bilinear smooths them.",
+        )),
+        section("Frame rate & VSync"),
+        top(choice(
+            "frame_rate",
+            "Race frame rate",
+            &["Original (the game's steps)", "Interpolated (smooth)"],
+            s.interpolate as usize,
+            "Claude Renderer: extra frames between the game's steps (the game speed under Gameplay), shown one step later.",
+        )),
+        sub(choice("fps_cap", "Frame rate limit", FPS_CAP_NAMES, fps_cap_index(s.fps_cap), "With VSync off and interpolated frames. VSync on: one frame per display refresh.")),
+        top(choice("vsync", "VSync", ON_OFF, s.vsync as usize, "Off: no waiting for the display (may tear on screens without variable refresh).")),
+        top(choice("show_fps", "Show frame rate", ON_OFF, s.show_fps as usize, "Frames per second in the bottom-left corner.")),
+        section("Renderer"),
+        top(choice(
+            "renderer",
+            "Renderer",
+            &["Original (software)", "Claude Renderer"],
+            s.native_renderer as usize,
+            "Original: the game's own 1995 picture (4:3, the game's steps). Claude Renderer: the world drawn from the game's data, widescreen. Applies when a race starts.",
+        )),
+    ]
+}
+
+/// The menu for Hi-Octane (`hioctane`: its game speed, its Graphics tab, its heading) or Screamer.
 fn build_for(s: &Settings, crt: &sr_crt::SharedCrt, hioctane: bool) -> Menu {
     let p = &s.pad;
     let tabs = vec![
@@ -115,92 +153,95 @@ fn build_for(s: &Settings, crt: &sr_crt::SharedCrt, hioctane: bool) -> Menu {
                 }),
                 section("Aspect ratio"),
                 top(choice("aspect", "Aspect", crate::display::ASPECT_NAMES, s.aspect.index(), crate::display::ASPECT_HINT)),
-                sub(choice(
+            ]
+            .into_iter()
+            // (Hi-Octane's menus are 2D pictures)
+            .chain((!hioctane).then(|| sub(choice(
                     "wide_menus",
                     "Widescreen menus",
                     ON_OFF,
                     s.wide_menus as usize,
                     "Wider than 4:3: the 3D scenes of the menus fill the width; 2D pictures keep black sides.",
-                )),
-            ],
+                ))))
+            .collect(),
         },
         Tab {
             title: "Graphics".into(),
             page: 0,
-            rows: vec![
-                section("Picture quality"),
-                top({
-                    let (options, index) = crate::display::render_scale_options(s);
-                    choice("render_scale", "Render scale", &options.iter().map(String::as_str).collect::<Vec<_>>(), index, crate::display::RENDER_SCALE_HINT)
-                }),
-                top(choice(
-                    "filter",
-                    "Texture filtering",
-                    &["Sharp (nearest)", "Smooth (bilinear)", "As the game asks"],
-                    match s.filter {
-                        sr_render::Filter::Nearest => 0,
-                        sr_render::Filter::Bilinear => 1,
-                        sr_render::Filter::Game => 2,
-                    },
-                    "Nearest keeps the original texels crisp at any resolution.",
-                )),
-                advanced("Rarely changed: how overlaps and vertex positions are worked out (the 1997 way or exact)."),
-                sub(choice(
-                    "depth",
-                    "Hidden surfaces",
-                    &["Depth buffer (correct)", "Polygon sorting (original)"],
-                    (!s.depth_buffer) as usize,
-                    "The game sorts polygons and sometimes draws a far one over a near one; the depth buffer resolves every pixel.",
-                )),
-                sub(choice(
-                    "precise",
-                    "Precise geometry",
-                    ON_OFF,
-                    s.precise_geometry as usize,
-                    "Exact vertex positions: no wobbling polygons or seams at high resolutions.",
-                )),
-                section("Frame rate & VSync"),
-                top(choice(
-                    "frame_rate",
-                    "Race frame rate",
-                    &["Original (the game's steps)", "Interpolated (smooth)"],
-                    s.interpolate as usize,
-                    "Extra frames between the game's simulation steps (shown one step, 30 ms at 33 per second, later).",
-                )),
-                sub(choice("fps_cap", "Frame rate limit", FPS_CAP_NAMES, fps_cap_index(s.fps_cap), "With VSync off and interpolated frames. VSync on: one frame per display refresh.")),
-                top(choice("vsync", "VSync", ON_OFF, s.vsync as usize, "Off: no waiting for the display (may tear on screens without variable refresh).")),
-                top(choice("show_fps", "Show frame rate", ON_OFF, s.show_fps as usize, "Frames per second in the bottom-left corner.")),
-                section("World & detail"),
-                top(choice(
-                    "detail",
-                    "Detail",
-                    &["Maximum (all distances)", "Original (lower when far)"],
-                    (!s.max_detail) as usize,
-                    "Cars, track and scenery at their highest detail at any distance.",
-                )),
-                top(choice(
-                    "visibility",
-                    "World drawn",
-                    &["Original (game's lists)", "Extended"],
-                    s.visibility.min(1) as usize,
-                    "Original: the game's hand-made lists (objects pop up). Extended: all it shows from the track in view.",
-                )),
-                section("Renderer"),
-                top(choice(
-                    "renderer",
-                    "Renderer",
-                    &["Original (Glide)", "Claude Renderer"],
-                    s.native_renderer as usize,
-                    "Claude Renderer: the world drawn by a new renderer from the game's own data. Applies from the next race.",
-                )),
-                sub(choice(
-                    "camera_collision",
-                    "Camera collision",
-                    ON_OFF,
-                    s.camera_collision as usize,
-                    "Claude Renderer: the chase cameras stay in front of walls instead of cutting through them.",
-                )),
-            ],
+            rows: if hioctane { hioctane_graphics(s) } else { vec![
+                    section("Picture quality"),
+                    top({
+                        let (options, index) = crate::display::render_scale_options(s);
+                        choice("render_scale", "Render scale", &options.iter().map(String::as_str).collect::<Vec<_>>(), index, crate::display::RENDER_SCALE_HINT)
+                    }),
+                    top(choice(
+                        "filter",
+                        "Texture filtering",
+                        &["Sharp (nearest)", "Smooth (bilinear)", "As the game asks"],
+                        match s.filter {
+                            sr_render::Filter::Nearest => 0,
+                            sr_render::Filter::Bilinear => 1,
+                            sr_render::Filter::Game => 2,
+                        },
+                        "Nearest keeps the original texels crisp at any resolution.",
+                    )),
+                    advanced("Rarely changed: how overlaps and vertex positions are worked out (the 1997 way or exact)."),
+                    sub(choice(
+                        "depth",
+                        "Hidden surfaces",
+                        &["Depth buffer (correct)", "Polygon sorting (original)"],
+                        (!s.depth_buffer) as usize,
+                        "The game sorts polygons and sometimes draws a far one over a near one; the depth buffer resolves every pixel.",
+                    )),
+                    sub(choice(
+                        "precise",
+                        "Precise geometry",
+                        ON_OFF,
+                        s.precise_geometry as usize,
+                        "Exact vertex positions: no wobbling polygons or seams at high resolutions.",
+                    )),
+                    section("Frame rate & VSync"),
+                    top(choice(
+                        "frame_rate",
+                        "Race frame rate",
+                        &["Original (the game's steps)", "Interpolated (smooth)"],
+                        s.interpolate as usize,
+                        "Extra frames between the game's simulation steps (shown one step, 30 ms at 33 per second, later).",
+                    )),
+                    sub(choice("fps_cap", "Frame rate limit", FPS_CAP_NAMES, fps_cap_index(s.fps_cap), "With VSync off and interpolated frames. VSync on: one frame per display refresh.")),
+                    top(choice("vsync", "VSync", ON_OFF, s.vsync as usize, "Off: no waiting for the display (may tear on screens without variable refresh).")),
+                    top(choice("show_fps", "Show frame rate", ON_OFF, s.show_fps as usize, "Frames per second in the bottom-left corner.")),
+                    section("World & detail"),
+                    top(choice(
+                        "detail",
+                        "Detail",
+                        &["Maximum (all distances)", "Original (lower when far)"],
+                        (!s.max_detail) as usize,
+                        "Cars, track and scenery at their highest detail at any distance.",
+                    )),
+                    top(choice(
+                        "visibility",
+                        "World drawn",
+                        &["Original (game's lists)", "Extended"],
+                        s.visibility.min(1) as usize,
+                        "Original: the game's hand-made lists (objects pop up). Extended: all it shows from the track in view.",
+                    )),
+                    section("Renderer"),
+                    top(choice(
+                        "renderer",
+                        "Renderer",
+                        &["Original (Glide)", "Claude Renderer"],
+                        s.native_renderer as usize,
+                        "Claude Renderer: the world drawn by a new renderer from the game's own data. Applies from the next race.",
+                    )),
+                    sub(choice(
+                        "camera_collision",
+                        "Camera collision",
+                        ON_OFF,
+                        s.camera_collision as usize,
+                        "Claude Renderer: the chase cameras stay in front of walls instead of cutting through them.",
+                    )),
+                ] },
         },
         Tab {
             title: "Audio".into(),
@@ -208,7 +249,11 @@ fn build_for(s: &Settings, crt: &sr_crt::SharedCrt, hioctane: bool) -> Menu {
             rows: vec![
                 section("Volume"),
                 top(number("master", "Master volume", pct(s.master_volume), (0, 100, 5), "%", "On top of the game's own volume settings.")),
-                top(number("music", "Music (CD)", pct(s.music_volume), (0, 100, 5), "%", "The original CD soundtrack, read from your disc image.")),
+                if hioctane {
+                    top(number("music", "Music", pct(s.music_volume), (0, 100, 5), "%", "The game's music (Sound Blaster FM)."))
+                } else {
+                    top(number("music", "Music (CD)", pct(s.music_volume), (0, 100, 5), "%", "The original CD soundtrack, read from your disc image."))
+                },
                 top(number("sfx", "Sound effects", pct(s.sfx_volume), (0, 100, 5), "%", "Engines, collisions, menus.")),
                 section("Mixing"),
                 top(choice(
@@ -216,7 +261,11 @@ fn build_for(s: &Settings, crt: &sr_crt::SharedCrt, hioctane: bool) -> Menu {
                     "Sound effect mixing",
                     &["Original (11 kHz)", "Full rate (44.1 kHz)"],
                     (!s.original_mixing) as usize,
-                    "Original: mixed at 11025 Hz like the 1997 sound driver. Full: smoother pitch changes.",
+                    if hioctane {
+                        "Original: mixed at 11025 Hz like a 1990s Sound Blaster driver. Full: smoother pitch changes."
+                    } else {
+                        "Original: mixed at 11025 Hz like the 1997 sound driver. Full: smoother pitch changes."
+                    },
                 )),
             ],
         },
@@ -259,7 +308,16 @@ fn build_for(s: &Settings, crt: &sr_crt::SharedCrt, hioctane: bool) -> Menu {
                 top(number("steer_sensitivity", "Steering sensitivity", pct(p.steer_sensitivity), (50, 200, 5), "%", "Multiplier on the stick before the game's own steering curve.")),
                 top(choice("steer_curve", "Steering response", CURVE_NAMES, curve_index(p.steer_curve), "Higher = finer control near the centre.")),
                 top(choice("pedal_curve", "Pedal response", CURVE_NAMES, curve_index(p.pedal_curve), "Higher = finer control at light throttle and brake.")),
-            ],
+            ]
+            .into_iter()
+            // Hi-Octane: its own button map (`hioctane_keys`: the menu buttons not used), no vibration, the game's
+            // dead zone left as it is (`hioctane_pad`)
+            .filter(|r| {
+                !hioctane
+                    || !matches!(r, Row::Group { .. })
+                        && !matches!(r, Row::Item { item, .. } if ["menu_buttons", "vibration", "compensate"].contains(&item.id.as_str()))
+            })
+            .collect(),
         },
         Tab {
             title: "Gameplay".into(),
@@ -280,7 +338,7 @@ fn build_for(s: &Settings, crt: &sr_crt::SharedCrt, hioctane: bool) -> Menu {
                 } else {
                     Vec::new()
                 },
-                vec![
+                if hioctane { Vec::new() } else { vec![
                 section("Game"),
                 top(choice(
                     "unlock_all",
@@ -320,13 +378,16 @@ fn build_for(s: &Settings, crt: &sr_crt::SharedCrt, hioctane: bool) -> Menu {
                     },
                     "The car physics depends on it: at 33, cars handle as on 1997 PCs. The picture stays smooth.",
                 )),
-                ],
+                ] },
             ]
             .concat(),
         },
         crate::crt_menu::tab(s, crt),
     ];
     let mut m = Menu::new(tabs);
+    if hioctane {
+        m.heading = "HI-OCTANE SETTINGS".into();
+    }
     m.toast_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(8));
     update_inactive(&mut m);
     m
@@ -498,7 +559,9 @@ pub fn apply(ctx: &Context, menu: &mut Menu) {
             _ => {}
         }
     }
-    *ctx.pad.lock().unwrap() = s.pad.clone();
+    // (Hi-Octane: its own buttons over the player's dead zones and curves; else every change here put Rally's map
+    // on the controller, the weapons and the view lost)
+    *ctx.pad.lock().unwrap() = if HIOCTANE.load(Relaxed) { crate::hioctane_pad(&s.pad) } else { s.pad.clone() };
     update_inactive(menu);
     menu.status = match std::fs::write(&ctx.path, s.to_ini()) {
         Ok(()) => crt_note.unwrap_or_else(|| note.unwrap_or("Saved").into()),

@@ -525,8 +525,10 @@ impl Default for GameOptions {
 pub fn boot(mut cfg: Config) -> Result<u32, String> {
     let (disc, vfs, exe) = if cfg.disc.is_dir() {
         // a game folder: the executable in it, no CD
+        // (the program may be in a folder of the game's, run from the game's own: Hi-Octane's EXEC\HIOCTANE.EXE)
         let name = cfg.exe.rsplit(['\\', '/']).next().unwrap_or(&cfg.exe).to_string();
-        let exe = std::fs::read(cfg.disc.join(&name)).map_err(|e| format!("{}: {e}", cfg.disc.join(&name).display()))?;
+        let path = cfg.disc.join(cfg.exe.replace('\\', "/"));
+        let exe = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         cfg.exe = name;
         match &cfg.cd {
             Some(cd) => {
@@ -554,7 +556,15 @@ pub fn boot(mut cfg: Config) -> Result<u32, String> {
         (Some(disc), vfs, exe)
     };
     let hash = sr_disc::sha256::hex(&sr_disc::sha256::sha256(&exe));
-    let profile = profile::find(&hash).ok_or_else(|| format!("{} (sha256 {hash}) is not a supported executable", cfg.exe))?;
+    let profile = profile::find(&hash).ok_or_else(|| {
+        // (Hi-Octane: the CD's own program, 10 Jun 1995, without Bullfrog's revision)
+        let hint = if cfg.exe.to_ascii_uppercase().ends_with("HIOCTANE.EXE") {
+            "\n\nHi-Octane Recomp runs the Revised Edition (Bullfrog's October 1995 patch): put its hioctanepatch.zip beside HiOctaneRecomp.exe and start again (the program puts it in place)."
+        } else {
+            ""
+        };
+        format!("{} (sha256 {hash}) is not a supported executable{hint}", cfg.exe)
+    })?;
     info!("executable {} = {}", cfg.exe, profile.name);
 
     let le = sr_le::LeImage::parse(&exe).map_err(|e| e.to_string())?;

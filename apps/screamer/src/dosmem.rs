@@ -49,3 +49,75 @@ pub fn open() -> bool {
     sr_runtime::mem::set_dos_areas_in_image();
     true
 }
+
+/// Tests under Wine (`SR_LOWMEM_TRAP=1`): the bottom memory below the program's image (10000h-90000h) made
+/// inaccessible where Wine has it committed, as on Windows where nothing is there for the game: a stray write by the
+/// game into DOS's conventional memory then crashes with its address in the log, as on a test PC.
+pub fn trap_low() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_FREE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualAlloc, VirtualQuery,
+    };
+    if std::env::var("SR_LOWMEM_TRAP").as_deref() != Ok("1") {
+        return;
+    }
+    // (Wine keeps the DOS area reserved and commits a page when it is first touched: committed here with no access)
+    let mut a = 0x1_0000usize;
+    while a < 0x9_0000 {
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { VirtualQuery(a as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+            break;
+        }
+        let end = (mbi.BaseAddress as usize + mbi.RegionSize).min(0x9_0000);
+        let ok = match mbi.State {
+            MEM_COMMIT => {
+                let mut old = 0;
+                unsafe { VirtualProtect(a as *const _, end - a, PAGE_NOACCESS, &mut old) != 0 }
+            }
+            MEM_RESERVE => !unsafe { VirtualAlloc(a as *const _, end - a, MEM_COMMIT, PAGE_NOACCESS) }.is_null(),
+            MEM_FREE => !unsafe { VirtualAlloc(a as *const _, end - a, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS) }.is_null(),
+            _ => false,
+        };
+        sr_runtime::info!("low memory trap: {a:#x}-{end:#x} state {:#x} type {:#x} protect {:#x} -> no access: {ok}", mbi.State, mbi.Type, mbi.Protect);
+        a = end.max(a + 0x1000);
+    }
+}
+
+/// With `SR_LOWMEM_TRAP=1`: every 10 s, the pages of 10000h-90000h that something has touched since `trap_low`
+/// (Wine opened them again: no longer no-access), with their non-zero bytes: the game's stray writes.
+pub fn report_low() {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, PAGE_NOACCESS, VirtualQuery};
+    if std::env::var("SR_LOWMEM_TRAP").as_deref() != Ok("1") {
+        return;
+    }
+    std::thread::spawn(|| {
+        let mut seen = std::collections::BTreeSet::new();
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(10));
+            let mut a = 0x1_0000usize;
+            while a < 0x9_0000 {
+                let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                if unsafe { VirtualQuery(a as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) } == 0 {
+                    break;
+                }
+                let end = (mbi.BaseAddress as usize + mbi.RegionSize).min(0x9_0000);
+                if mbi.Protect != PAGE_NOACCESS && mbi.Protect != 0 {
+                    for page in (a..end).step_by(0x1000) {
+                        let bytes = unsafe { std::slice::from_raw_parts(page as *const u8, 0x1000) };
+                        let nz: Vec<String> = bytes
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, b)| **b != 0)
+                            .take(16)
+                            .map(|(i, b)| format!("{:#x}={b:02x}", page + i))
+                            .collect();
+                        if seen.insert((page, nz.clone())) {
+                            sr_runtime::info!("low memory touched: page {page:#x} protect {:#x}: {}", mbi.Protect, nz.join(" "));
+                        }
+                    }
+                }
+                a = end.max(a + 0x1000);
+            }
+        }
+    });
+}
+

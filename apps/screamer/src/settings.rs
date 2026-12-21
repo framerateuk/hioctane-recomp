@@ -123,7 +123,7 @@ impl Default for Settings {
             crt_recent: Vec::new(),
             crt_params: BTreeMap::new(),
         };
-        if crate::SCREAMER2 { screamer2_defaults(s) } else { s }
+        if crate::SCREAMER2 || crate::HIOCTANE_BUILD { screamer2_defaults(s) } else { s }
     }
 }
 
@@ -431,7 +431,13 @@ impl Settings {
             on_off(p.compensate_game_dead_zone),
             self.crt_ini(true),
         );
-        if crate::SCREAMER2 { screamer2_header(&ini) } else { ini }
+        if crate::HIOCTANE_BUILD {
+            hioctane_header(&ini)
+        } else if crate::SCREAMER2 {
+            screamer2_header(&ini)
+        } else {
+            ini
+        }
     }
 
     /// Settings written by the previous version with its default controller layout (Y / X
@@ -719,6 +725,15 @@ impl Settings {
 
 /// The settings file's opening lines for the Screamer 2 build: its name, and the game's place
 /// (`S2\\` and `disc\\` beside the program; `path` is not used).
+fn hioctane_header(ini: &str) -> String {
+    let Some(at) = ini.find("path = ") else { return ini.to_string() };
+    let head = "; Hi-Octane settings. Edit while the game is not running.\n\
+                \n\
+                [game]\n\
+                ; not used: the game is HIOCTANE\\ beside the program (the CD's files and Bullfrog's revision)\n";
+    format!("{head}{}", &ini[at..])
+}
+
 fn screamer2_header(ini: &str) -> String {
     let Some(at) = ini.find("path = ") else { return ini.to_string() };
     let head = "; Screamer 2 settings. Edit while the game is not running.\n\

@@ -1060,6 +1060,10 @@ struct Step {
 
 #[derive(Default)]
 struct Native {
+    /// The renderer setting, read when a race starts (`sky`): false = the game's own software picture this race.
+    on: bool,
+    /// `shown` at the last world drawn (a race starts after a gap: the menus between races).
+    last_world: Option<u64>,
     built: Option<(u64, Built)>,
     uploaded: Option<u64>,
     failed: bool,
@@ -1184,6 +1188,23 @@ fn frame_state(m: &Machine, pitch: u32) -> FrameState {
 /// picture). The scene of a new track is built at its first picture from the game's palette (the race starts
 /// fading in: the native view is dimmed with the fade), or without one once the DAC has settled.
 fn sky(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
+    // the renderer setting (Graphics, "Renderer"), read when a race starts
+    let on = with_native(|n| {
+        if n.last_world.is_none_or(|l| n.shown.wrapping_sub(l) > 30) {
+            n.on = fake() || skip() || crate::native::frame::requested();
+            crate::info!("hio native: race start, {}", if n.on { "Claude Renderer" } else { "original software renderer" });
+        }
+        n.last_world = Some(n.shown);
+        if !n.on {
+            n.drawing = false;
+            n.pending = None;
+            n.models = None;
+        }
+        n.on
+    });
+    if !on {
+        return HookResult::Resume(tramp);
+    }
     let key = track_key(m);
     let ph = palette_hash();
     let src = rd(m.img.link(GAME_PAL));
@@ -1646,6 +1667,12 @@ fn underlay(b: &mut dyn crate::glide::Backend, size: (u32, u32), pixels: &mut [u
     let mut g = NATIVE.lock().unwrap();
     let n = g.get_or_insert_with(Native::default);
     n.shown += 1;
+    // the original renderer this race: the game's own picture alone
+    if !n.on {
+        n.world_drawn = false;
+        n.history.clear();
+        return None;
+    }
     let pending = n.take_pending();
     let fresh = pending.is_some();
     let race = std::mem::take(&mut n.world_drawn);

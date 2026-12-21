@@ -28,7 +28,17 @@ fn wide(s: &str) -> Vec<u16> {
 
 /// Show a message box (the program has no console in release builds).
 pub fn message(text: &str, error: bool) {
-    message_as(if crate::SCREAMER2 { "Screamer 2" } else { "Screamer Rally" }, text, error);
+    message_as(
+        if crate::HIOCTANE_BUILD {
+            "Hi-Octane Recomp"
+        } else if crate::SCREAMER2 {
+            "Screamer 2"
+        } else {
+            "Screamer Rally"
+        },
+        text,
+        error,
+    );
 }
 
 /// A message box with its own caption.

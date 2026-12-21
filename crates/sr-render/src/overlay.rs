@@ -132,6 +132,8 @@ pub struct Menu {
     pub status: String,
     /// Hint shown for a few seconds after start ("F12: settings").
     pub toast_until: Option<std::time::Instant>,
+    /// The panel's title (empty: "SCREAMER RALLY SETTINGS").
+    pub heading: String,
     ext: bool,
     /// Rows of a paged list that fit the panel, as last painted (`Row::Pager`).
     pub page_rows: std::sync::atomic::AtomicUsize,
@@ -787,7 +789,7 @@ fn paint_menu(menu: &Menu, lay: &Layout) -> Canvas {
     c.fill(w - 1, 1, 1, h - 2, BORDER);
     let right = PAD + CONTENT_W;
     // title, and the key that opens the menu (or what was saved)
-    c.text(PAD, TITLE_Y, "SCREAMER RALLY SETTINGS", WHITE);
+    c.text(PAD, TITLE_Y, if menu.heading.is_empty() { "SCREAMER RALLY SETTINGS" } else { &menu.heading }, WHITE);
     if menu.status.is_empty() {
         c.text_right(right, TITLE_Y, "F12 / BACK", MUTED);
     } else {

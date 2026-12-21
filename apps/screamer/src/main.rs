@@ -21,6 +21,7 @@ mod firstrun;
 mod keyscript;
 mod language;
 mod dosmem;
+mod hio_patch;
 mod launcher;
 mod menu;
 mod settings;
@@ -58,6 +59,20 @@ pub const SCREAMER2: bool = match option_env!("SR_GAME") {
     Some(v) => matches!(v.as_bytes(), b"screamer2"),
     None => false,
 };
+
+/// The Hi-Octane build (built with SR_GAME=hioctane): it runs Hi-Octane from `HIOCTANE\` beside the program
+/// (the CD's files, Bullfrog's revision put in place by `hio_patch`), with Screamer 2's display defaults and its own
+/// names; never Rally's first-run window.
+pub const HIOCTANE_BUILD: bool = match option_env!("SR_GAME") {
+    Some(v) => matches!(v.as_bytes(), b"hioctane"),
+    None => false,
+};
+
+/// What the Hi-Octane build needs beside the program.
+const HIOCTANE_NEEDS: &str = "Hi-Octane Recomp runs from your own copy of the game. Next to HiOctaneRecomp.exe, put:\n\n\
+    - your Hi-Octane CD as a CD image (.cue and .bin, or .iso), and\n\
+    - Bullfrog's Revised Edition patch, hioctanepatch.zip (the program puts it in place the first time).\n\n\
+    See the README for the details.";
 
 /// What the Screamer 2 build needs beside the program.
 const SCREAMER2_NEEDS: &str = "Screamer 2 runs from your own copy of the game. Put one of these next to Screamer2Recomp.exe (or unzip this program into it):\n\n\
@@ -145,8 +160,8 @@ fn parse_args() -> Result<Args, String> {
     // no game named, Hi-Octane beside the program (`HIOCTANE\`, as in the package): that (a Windows double-click;
     // the Deck's launch script names it)
     if a.folder.is_none() && a.disc.is_none() && is_hioctane(&exe_dir.join("HIOCTANE")) {
+        a.exe = hioctane_exe(&exe_dir.join("HIOCTANE")).unwrap_or("HIOCTANE.EXE").into();
         a.folder = Some(exe_dir.join("HIOCTANE"));
-        a.exe = "HIOCTANE.EXE".into();
     }
     Ok(a)
 }
@@ -316,9 +331,15 @@ fn prepare_install(c_root: &Path, game: &Path, controller: bool) -> Result<sr_in
 }
 
 /// Hi-Octane (Bullfrog, 1995) in `game`: the CD's folders with the Revised Edition's files over them
-/// (`MAPS\`, `DATA\TMAPS.DAT`, `HIOCTANE.EXE`).
+/// (`MAPS\`, `DATA\TMAPS.DAT`, the program: `hioctane_exe`).
 fn is_hioctane(game: &Path) -> bool {
-    game.join("MAPS").is_dir() && game.join("DATA").join("TMAPS.DAT").is_file() && game.join("HIOCTANE.EXE").is_file()
+    game.join("MAPS").is_dir() && game.join("DATA").join("TMAPS.DAT").is_file() && hioctane_exe(game).is_some()
+}
+
+/// Hi-Octane's program in `game`, relative to it: `HIOCTANE.EXE` (the Deck package), else `EXEC\HIOCTANE.EXE`
+/// (where the CD and the Revised Edition's INSTALL.EXE put it). The game runs from `game` either way.
+fn hioctane_exe(game: &Path) -> Option<&'static str> {
+    ["HIOCTANE.EXE", "EXEC\\HIOCTANE.EXE"].into_iter().find(|e| game.join(e.replace('\\', "/")).is_file() || game.join(e).is_file())
 }
 
 /// Hi-Octane's sound settings, which its SETSOUND program would write to `C:\HIOCTANE.CD\SOUND`: Miles' `DIG.INI`
@@ -329,7 +350,7 @@ fn is_hioctane(game: &Path) -> bool {
 /// joystick (port 201h) steers on the left stick, the triggers are its Y axis (right = accelerate, left =
 /// decelerate), X / B / A its buttons 1 / 2 / 3 (minigun, missile, booster: tested 21 Dec 2026), Y the next view. The
 /// dead zones and curves stay the player's; the game's own thresholds apply (no Rally dead-zone lift).
-fn hioctane_pad(player: &sr_input::PadSettings) -> sr_input::PadSettings {
+pub(crate) fn hioctane_pad(player: &sr_input::PadSettings) -> sr_input::PadSettings {
     use sr_input::{Source, Stick};
     sr_input::PadSettings {
         compensate_game_dead_zone: false,
@@ -583,8 +604,38 @@ fn main() -> ExitCode {
     log::init(&logs.join("runtime.log"), args.level);
     // VGA memory and DOS memory at their true addresses, in the program's image (dosmem.rs)
     dosmem::open();
+    dosmem::trap_low();
+    dosmem::report_low();
+    // Hi-Octane build: the game in HIOCTANE\ beside the program, unpacked there from a CD image if that is what the
+    // player has
+    if HIOCTANE_BUILD && args.folder.is_none() && args.disc.is_none() {
+        let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
+        let game = exe_dir.join("HIOCTANE");
+        if !is_hioctane(&game) {
+            if let Err(e) = hio_patch::unpack_cd(&exe_dir) {
+                log::write(Level::Error, format_args!("Hi-Octane: the CD image could not be unpacked: {e}"));
+                log::flush();
+                firstrun::message(&format!("Hi-Octane's CD image could not be unpacked:\n\n{e}"), true);
+                return ExitCode::FAILURE;
+            }
+        }
+        if let Some(exe) = hioctane_exe(&game).filter(|_| is_hioctane(&game)) {
+            args.exe = exe.into();
+            args.folder = Some(game);
+        }
+    }
+    // Hi-Octane: Bullfrog's revision put in place from the player's patch, if the game is not revised yet
+    if let Some(folder) = args.folder.clone().filter(|f| is_hioctane(f)) {
+        let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
+        if let Err(e) = hio_patch::apply(&folder, &args.exe, &exe_dir) {
+            log::write(Level::Error, format_args!("Hi-Octane: the patch could not be put in place: {e}"));
+            log::flush();
+            firstrun::message_as("Hi-Octane Recomp", &format!("Bullfrog's Revised Edition patch could not be put in place:\n\n{e}"), true);
+            return ExitCode::FAILURE;
+        }
+    }
     // no game named: Screamer 2 beside the program, if it is there
-    if args.folder.is_none() && args.disc.is_none() {
+    if args.folder.is_none() && args.disc.is_none() && !HIOCTANE_BUILD {
         let exe_dir = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)).unwrap_or_default();
         screamer2_beside(&exe_dir, &mut args);
     }
@@ -610,6 +661,11 @@ fn main() -> ExitCode {
         // Screamer 2 from its CD (the 3dfx program in C:\SR of the program's installation)
         log::write(Level::Info, format_args!("game: Screamer 2 from its CD image {}", image.display()));
         (image, None)
+    } else if HIOCTANE_BUILD {
+        log::write(Level::Error, format_args!("no Hi-Octane: no HIOCTANE folder (with MAPS, DATA\\TMAPS.DAT and the program) beside the program"));
+        log::flush();
+        firstrun::message(&format!("No Hi-Octane found.\n\n{HIOCTANE_NEEDS}"), true);
+        return ExitCode::FAILURE;
     } else if SCREAMER2 {
         log::write(Level::Error, format_args!("no Screamer 2 game: {}", args.s2_problem.as_deref().unwrap_or("nothing found beside the program")));
         log::flush();

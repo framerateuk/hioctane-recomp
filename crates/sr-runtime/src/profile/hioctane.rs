@@ -94,13 +94,20 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
         let mode = m.img.link(0x16a73c).to_le_bytes();
         let set = |v: u8| -> Vec<u8> { [0x66, 0xc7, 0x05].into_iter().chain(mode).chain([v, 0]).collect() };
         m.patch("start-up screen mode 640x480", 0x29c68, &set(1), &set(8))?;
-        m.patch(
-            "start-up screen mode 640x480 (player)",
-            0x29c79,
-            &[0x66, 0xc7, 0x84, 0x02, 0x10, 0x27, 0x02, 0x00, 0x01, 0x00],
-            &[0x66, 0xc7, 0x84, 0x02, 0x10, 0x27, 0x02, 0x00, 0x08, 0x00],
-        )?;
     }
+    // ... and the player's copy, `mov word [edx+eax+22710h], 1` with edx = the level (`[b92f8]`, eax = 958h x the
+    // player): on the first start there is no level yet (it is allocated further on, `29e36`), so DOS wrote the word
+    // into conventional memory at 22710h + 958h x player. Under Wine the bottom megabyte is mapped and the stray
+    // write went unseen; on Windows it is not, and the game crashed at start-up (tested 21 Dec 2026). The write is
+    // done here only when there is a level, then the game goes on after the instruction.
+    let player_mode = if std::env::var("SR_LOWRES").as_deref() == Ok("1") { 1 } else { 8 };
+    m.install_hook_arg(
+        "start-up screen mode (player's copy, only with a level)",
+        0x29c79,
+        &[0x66, 0xc7, 0x84, 0x02, 0x10, 0x27, 0x02, 0x00, 0x01, 0x00],
+        player_screen_mode,
+        player_mode,
+    )?;
 
     if let Err(e) = crate::vga::init(m) {
         crate::warn!("{e}");
@@ -168,6 +175,14 @@ fn clock_stop(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
     }
     f.eax = 1;
     HookResult::Return(0)
+}
+
+/// In place of `mov word [edx+eax+22710h], mode` (`29c79`, 10 bytes): the write only when the level exists (edx).
+fn player_screen_mode(m: &mut Machine, f: &mut HookFrame, mode: u32) -> HookResult {
+    if f.edx != 0 {
+        unsafe { crate::mem::wr16(f.edx.wrapping_add(f.eax).wrapping_add(0x22710), mode as u16) };
+    }
+    HookResult::Resume(m.img.link(0x29c83))
 }
 
 /// Before `mov ecx, [esp+10h] / mov ebx, eax / mov ax, 0501h / int 31h` in Watcom's heap growth (`72673`, the size
