@@ -360,6 +360,14 @@ static PRESENTER: Mutex<Option<Presenter>> = Mutex::new(None);
 pub type Underlay = fn(&mut dyn crate::glide::Backend, (u32, u32), &mut [u8]) -> Option<u8>;
 static UNDERLAY: std::sync::OnceLock<Underlay> = std::sync::OnceLock::new();
 
+/// Black over the 3D layer, alpha 0-255 (a fade: the game dims the picture through the DAC, the layer's colours
+/// are the game's at full brightness), for the picture being composed; set by the underlay.
+static DIM: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn set_dim(alpha: u8) {
+    DIM.store(alpha, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn set_underlay(f: Underlay) {
     let _ = UNDERLAY.set(f);
 }
@@ -536,6 +544,7 @@ fn compose(p: &mut Presenter, first: bool) -> Option<(u32, u32, [[u8; 3]; 256])>
             p.opened = Some((w, h));
         }
         // a 3D layer under the picture (Screamer stage 4): the palette index that marks "3D here"
+        DIM.store(0, std::sync::atomic::Ordering::Relaxed);
         let key = UNDERLAY.get().and_then(|f| f(b.as_mut(), (w, h), &mut p.pixels));
         let mut lut = [0u16; 256];
         for (l, &c) in lut.iter_mut().zip(pal.iter()) {
@@ -550,7 +559,17 @@ fn compose(p: &mut Presenter, first: bool) -> Option<(u32, u32, [[u8; 3]; 256])>
             None => p.mask.resize(p.px.len(), true),
         }
         let part = crate::glide::LfbPart { x0: 0, x1: w, y0: 0, y1: h, anchor: 0 };
-        b.lfb_write((0, 0, w, h), &p.px, &p.mask, &[part], None, &[]);
+        // the fade over the 3D layer: black over the whole view (widescreen sides too), under the picture
+        let dim = DIM.load(std::sync::atomic::Ordering::Relaxed);
+        let sprites: Vec<crate::glide::Sprite2D> = if key.is_some() && dim > 0 {
+            let (pw, ph) = (128u32, 96u32);
+            let rgba = vec![(dim as u32) << 24; (pw * ph) as usize];
+            let pic = std::sync::Arc::new(crate::glide::Picture { key: 0xd1a0_0000_0000_0000 | dim as u64, w: pw, h: ph, rgba });
+            vec![crate::glide::Sprite2D { pic, dst: [0.0, 0.0, w as f32, h as f32], clip: [0, 0, w as i32, h as i32], anchor: 2 }]
+        } else {
+            Vec::new()
+        };
+        b.lfb_write((0, 0, w, h), &p.px, &p.mask, &[part], None, &sprites);
     }
     Some((w, h, pal))
 }

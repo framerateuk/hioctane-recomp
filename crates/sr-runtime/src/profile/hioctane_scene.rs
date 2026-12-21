@@ -66,6 +66,14 @@ const SIN: u32 = 0xa9184;
 const COS: u32 = 0xa9984;
 /// In `26b40`: the sky's test (`mov ebp, [bbc96]`; eax = the pitch, not yet stored) and the code after the sky.
 const SKY_AT: u32 = 0x26c6b;
+/// The game's palette (a pointer to 768 bytes, 6-bit: what the race uploads, `27b35`; fades step the DAC from
+/// one palette to another, `65390`): the scene's colours at full brightness, whatever fade the DAC is in.
+const GAME_PAL: u32 = 0xb90d8;
+/// The index that marks "3D here" in the game's race pictures (the native view under them): index 1, which the
+/// races' own pictures (HUD, what the game still draws) do not use. (Chosen from the first races' pictures until
+/// 21 Dec 2026: the count never ran, so it was 1 in every test.) The menus do use it: the native view shows only
+/// under race pictures (`underlay`).
+const KEY: u8 = 1;
 const SKY_DONE: u32 = 0x26cca;
 /// In `22060`: after a cell's objects are collected (`mov al, [esi+0Ah]`), and the next cell.
 const CELL_AT: u32 = 0x22143;
@@ -222,8 +230,24 @@ fn uv_entries(m: &Machine) -> Vec<[[f32; 2]; 4]> {
 }
 
 /// 0x00RRGGBB of the DAC's 6-bit values.
-fn palette() -> Box<[u32; 256]> {
-    let dac = crate::vga::palette();
+/// The game's palette (`GAME_PAL`) when it holds one, else the DAC's.
+fn game_palette(at: u32) -> [[u8; 3]; 256] {
+    source_palette(at).unwrap_or_else(crate::vga::palette)
+}
+
+fn source_palette(at: u32) -> Option<[[u8; 3]; 256]> {
+    if at == 0 || !mem::readable(at, 768) {
+        return None;
+    }
+    let b = unsafe { mem::slice(at, 768) };
+    if b.iter().all(|&v| v & 63 == 0) {
+        return None;
+    }
+    Some(std::array::from_fn(|i| [b[3 * i], b[3 * i + 1], b[3 * i + 2]]))
+}
+
+fn palette(at: u32) -> Box<[u32; 256]> {
+    let dac = game_palette(at);
     let mut p = Box::new([0u32; 256]);
     for (o, c) in p.iter_mut().zip(dac.iter()) {
         let e = |v: u8| ((v as u32 & 63) << 2) | ((v as u32 & 63) >> 4);
@@ -396,7 +420,7 @@ fn track_key(m: &Machine) -> Option<u64> {
 fn build(m: &Machine) -> Option<Built> {
     let base = level_base(m)?;
     let started = std::time::Instant::now();
-    let pal = palette();
+    let pal = palette(rd(m.img.link(GAME_PAL)));
     let mut scene = SceneData::default();
     // the shade table (64 rows x 256 indices) as four 64 x 64 textures, one per 64 indices
     let shades = m.img.link(SHADES);
@@ -1011,12 +1035,11 @@ struct Native {
     /// The palette of the last frame with a world (the last frame is shown again only under it: menus have their
     /// own palette and may use the key index); the native view was drawn at the last picture; pictures still to clear
     /// (the view beyond the picture, widescreen, keeps the last frame otherwise).
-    last_pal: u64,
-    native_on: bool,
-    clears_due: u32,
+    /// A world was drawn for the picture about to be shown (the sky); the game's palette (`GAME_PAL`).
+    world_drawn: bool,
+    src_pal: u32,
     drawing: bool,
-    /// Uses of each index in the race's pictures before the native view starts; the key chosen.
-    seen: Vec<u64>,
+    /// The key (`KEY`, once a scene is built).
     key: Option<u8>,
     frames: u64,
     shown: u64,
@@ -1109,18 +1132,23 @@ fn frame_state(m: &Machine, pitch: u32) -> FrameState {
 
 /// The sky's test in `26b40`: decide whether this frame's world is native, keep its view; under the native view
 /// the view is filled with the key instead of the sky (only what the game draws over it then covers the native
-/// picture). The scene of a new track is built once its palette has settled (races start with a fade).
+/// picture). The scene of a new track is built at its first picture from the game's palette (the race starts
+/// fading in: the native view is dimmed with the fade), or without one once the DAC has settled.
 fn sky(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
     let key = track_key(m);
     let ph = palette_hash();
+    let src = rd(m.img.link(GAME_PAL));
     let need = with_native(|n| {
         n.frames += 1;
+        n.world_drawn = true;
+        n.src_pal = src;
         if ph == n.pal_hash {
             n.pal_same += 1;
         } else {
             (n.pal_hash, n.pal_same) = (ph, 0);
         }
-        key.is_some() && !n.failed && n.built.as_ref().map(|b| b.0) != key && n.pal_same >= 15
+        let settled = n.pal_same >= 15 || source_palette(src).is_some();
+        key.is_some() && !n.failed && n.built.as_ref().map(|b| b.0) != key && settled
     });
     if need {
         if let Some(b) = build(m) {
@@ -1129,6 +1157,9 @@ fn sky(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
                 n.built = key.map(|k| (k, b));
                 n.atlas = Atlas::default();
                 n.history.clear();
+                if n.key.is_none() {
+                    n.key = Some(KEY);
+                }
             });
         }
     }
@@ -1137,7 +1168,8 @@ fn sky(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
     let mm: &Machine = m;
     let native = with_native(|n| {
         let built = key.is_some() && n.built.as_ref().map(|b| b.0) == key;
-        let ready = built && if fake() || skip() { true } else { n.uploaded == key && n.key.is_some() };
+        // (the scene goes up at this picture's underlay, before its native view: the first picture is native too)
+        let ready = built && if fake() || skip() { true } else { n.key.is_some() };
         if ready && skip() {
             n.key = Some(SKIP_KEY);
         }
@@ -1566,22 +1598,12 @@ fn underlay(b: &mut dyn crate::glide::Backend, size: (u32, u32), pixels: &mut [u
     let n = g.get_or_insert_with(Native::default);
     n.shown += 1;
     let pending = n.take_pending();
-    let pal = palette_hash();
     let fresh = pending.is_some();
+    let race = std::mem::take(&mut n.world_drawn);
     if let Some(step) = pending {
         n.history.push_back(step);
         while n.history.len() > 4 {
             n.history.pop_front();
-        }
-        n.last_pal = pal;
-    }
-    if n.key.is_none() {
-        // the race's own pictures (a world was drawn for them) before the native view
-        if fresh {
-            n.seen.resize(256, 0);
-            for &i in pixels.iter() {
-                n.seen[i as usize] += 1;
-            }
         }
     }
     if let Some((key, built)) = &n.built {
@@ -1589,12 +1611,6 @@ fn underlay(b: &mut dyn crate::glide::Backend, size: (u32, u32), pixels: &mut [u
             match b.native_scene(&built.scene) {
                 Ok(()) => {
                     n.uploaded = Some(*key);
-                    if n.key.is_none() {
-                        n.seen.resize(256, 0);
-                        let k = (1..255usize).min_by_key(|&i| n.seen[i]).unwrap();
-                        n.key = Some(k as u8);
-                        crate::info!("hio native: key index {k} (seen {} times before)", n.seen[k]);
-                    }
                 }
                 Err(e) => {
                     crate::warn!("hio native: the renderer refused the scene: {e}");
@@ -1604,12 +1620,13 @@ fn underlay(b: &mut dyn crate::glide::Backend, size: (u32, u32), pixels: &mut [u
         }
     }
     let k = n.key?;
-    // this picture's step, or (a picture without a new world that still shows the key, under the race's palette:
-    // a pause; or 60 fps, an in-between frame) the last
+    // this picture's step, or (60 fps, an in-between frame; a race picture shown again: a pause, a fade) the last:
+    // a race picture is mostly the key (its view), menus have it in a few pixels of their own (their text)
     let t0 = std::time::Instant::now();
     let mut blended: Option<Option<(f64, std::time::Instant)>> = None;
     let newest = n.history.back().filter(|s| s.fs.size == size);
-    let shown = newest.is_some() && n.uploaded.is_some() && (fresh || (pal == n.last_pal && pixels.iter().any(|&i| i == k)));
+    let mostly_key = || pixels.iter().filter(|&&i| i == k).count() * 4 >= pixels.len();
+    let shown = newest.is_some() && n.uploaded.is_some() && (fresh || (!race && mostly_key()));
     let picked = shown.then(|| {
         let newest = n.history.back().unwrap();
         if crate::interp::enabled() {
@@ -1625,27 +1642,19 @@ fn underlay(b: &mut dyn crate::glide::Backend, size: (u32, u32), pixels: &mut [u
         (newest.fs, newest.meshes.clone())
     });
     let Some((fs, world)) = picked else {
-        // not native (a menu): clear what the native view left (both buffers and one more)
-        if std::mem::take(&mut n.native_on) {
-            n.clears_due = 3;
-        }
-        if n.clears_due > 0 {
-            n.clears_due -= 1;
-            if let Some(last) = n.history.back() {
-                let mut fd = frame_data(&last.fs, Vec::new(), None, &crate::vga::palette());
-                fd.views[0].clear = Some([0, 0, 0, 255]);
-                fd.views[0].fog = None;
-                fd.views[0].sky = None;
-                if let Err(e) = b.native_frame(&fd).and_then(|_| b.native_view(&fd, 0).map(|_| ())) {
-                    crate::warn!("hio native: clearing: {e}");
-                }
-            }
-        }
+        // not native (a menu): the picture alone (the renderer clears the widescreen sides)
         return None;
     };
-    n.native_on = true;
     let sky_tex = n.built.as_ref().and_then(|b| b.1.sky_texture);
-    let mut fd = frame_data(&fs, world, sky_tex, &crate::vga::palette());
+    let mut fd = frame_data(&fs, world, sky_tex, &game_palette(n.src_pal));
+    // the fade: the DAC against the game's palette dims the native view as it dims the picture
+    if let Some(sp) = source_palette(n.src_pal) {
+        let sum = |p: &[[u8; 3]; 256]| p.iter().flatten().map(|&v| (v & 63) as u32).sum::<u32>();
+        let (d, s) = (sum(&crate::vga::palette()), sum(&sp));
+        if s > 0 && d < s {
+            crate::vga::set_dim((((s - d) as f64 / s as f64 * 255.0).round() as u32 & !7).min(255) as u8);
+        }
+    }
     if !n.atlas.dirty.is_empty() || n.atlas.whole {
         match n.built.as_ref().and_then(|b| b.1.sprites.as_ref()).map(|st| st.tex) {
             Some(tex) => fd.texture_updates = n.atlas.take_updates(tex),
