@@ -115,6 +115,7 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
     }
     // stage 4: the world through the native renderer (SR_HIO_NATIVE)
     super::hioctane_scene::install(m)?;
+    super::hioctane_sprites::install(m)?;
     crate::segjit::SegJit::init(m, &[]);
     Ok(())
 }
@@ -266,6 +267,7 @@ fn present(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
     pace();
     super::hioctane_survey::frame(m);
     super::hioctane_scene::present(m);
+    super::hioctane_sprites::frame();
     super::s2_soft::note_tick_frame();
     if crate::time::cooperative_timer() {
         if let Some(s) = m.sched.as_ref() {

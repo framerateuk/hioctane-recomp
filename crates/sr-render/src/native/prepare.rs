@@ -239,6 +239,16 @@ pub fn texture_levels(t: &TextureData, key: Option<u32>) -> Vec<(u32, u32, Vec<u
 /// (nearest texel; uv are relative to the texture, so the mapping is unchanged) and its
 /// chain generated or cut to `levels`. With the texture's own shape this is
 /// [`texture_levels`].
+/// Bytes of a texture's level-0 pixels in its format.
+pub fn texel_bytes(t: &TextureData) -> usize {
+    let per = match t.format {
+        TexFormat::Indexed8 { .. } | TexFormat::Rgb332 | TexFormat::Alpha8 | TexFormat::Intensity8 | TexFormat::AlphaIntensity44 => 1,
+        TexFormat::IndexedAlpha88 { .. } | TexFormat::Rgb565 | TexFormat::Argb1555 | TexFormat::Argb4444 | TexFormat::AlphaIntensity88 => 2,
+        TexFormat::Rgba8 => 4,
+    };
+    t.width as usize * t.height as usize * per
+}
+
 pub fn texture_levels_as(t: &TextureData, key: Option<u32>, w: u32, h: u32, levels: u32) -> Vec<(u32, u32, Vec<u32>)> {
     let mut own = texture_levels(t, key);
     let levels = levels.max(1);

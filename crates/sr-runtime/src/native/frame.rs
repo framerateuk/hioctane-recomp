@@ -885,6 +885,7 @@ fn draw_view(m: &mut Machine, cells: Option<&super::visibility::GameCells>) -> b
         dynamic_backing: dynamics.backing,
         dynamic_order: dynamics.order,
         dynamic_dissolve: dynamics.dissolve,
+        texture_updates: Vec::new(),
     };
     let t1 = std::time::Instant::now();
     let Some(g) = m.glide.as_mut() else { return false };

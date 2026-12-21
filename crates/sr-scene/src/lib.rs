@@ -356,8 +356,10 @@ pub enum Combine {
     /// byte, e.g. [`TexFormat::Intensity8`]), read without filtering; the vertex colour's red
     /// byte / 4 is the row (interpolated, then truncated); colour = texture `table + index / 64`
     /// at (index % 64, row): four textures of the material texture's size and format, one per
-    /// 64 indices, as many rows as the texture is high. Alpha = vertex alpha. No fog: the rows
-    /// carry it (the vertex colour fades toward the table's fog row).
+    /// 64 indices, as many rows as the texture is high. Alpha = vertex alpha x the index texel's
+    /// alpha (e.g. [`TexFormat::AlphaIntensity88`]: index and alpha). No fog: the rows
+    /// carry it (the vertex colour fades toward the table's fog row). With a colour-keyed material, index texels of
+    /// the key (an [`TexFormat::Intensity8`] index 0: key 0) are holes.
     Lookup { table: u32 },
 }
 
@@ -523,6 +525,10 @@ pub struct FrameData {
     /// between the two steps' pictures of the entry (its [`AnimSource::Phase`] texture frame;
     /// [`Dissolve`]). Empty or [`Dissolve::NONE`]: the frame of [`Instance::phase`] only.
     pub dynamic_dissolve: Vec<Dissolve>,
+    /// New pixels for textures of the scene, from this frame on: (texture, pixels in the
+    /// texture's own size and format). The scene's other textures are kept; a texture made
+    /// for this (sprites met during a race) avoids uploading the scene again.
+    pub texture_updates: Vec<(u32, Vec<u8>)>,
 }
 
 /// [`FrameData::dynamic_dissolve`]: the texels drawn are `(1 - t)` of the picture at the

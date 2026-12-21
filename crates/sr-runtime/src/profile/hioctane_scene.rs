@@ -26,14 +26,15 @@
 //! `SR_HIO_CPU=DIR,FRAME[,FRAME...]` writes, at those shown frames, the game's picture and the
 //! scene drawn on the CPU with the same camera (`gameN.ppm`, `cpuN.ppm`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Mutex;
 
 use crate::Machine;
 use crate::cpu::HookFrame;
 use crate::hooks::HookResult;
 use crate::mem;
-use crate::native::scene::{Camera, Combine, Fog, FrameData, FrameMesh, Material, Mesh, MeshRange, Mipmaps, Projection, SceneData, Sky, TexFormat, TextureData, Vertex, View, Wrap};
+use crate::miles;
+use crate::native::scene::{Blend, Camera, Combine, Fog, FrameData, FrameMesh, Material, Mesh, MeshRange, Mipmaps, Projection, SceneData, Sky, TexFormat, TextureData, Transparency, Vertex, View, Wrap};
 
 // link addresses
 const LEVEL: u32 = 0xb92f8;
@@ -82,6 +83,44 @@ const LIFT: f64 = 8.0;
 /// Cells drawn around the camera's beyond the view distance.
 const MARGIN: i32 = 4;
 
+// the models (`31920`: a mesh drawn with a matrix)
+/// In `31920` after the mesh's vertices are in `138da0` (object space), before its faces: [esp] the mesh, [esp+10h]
+/// the per-vertex light (8 bytes, +6 the shade), [esp+2Ch] the draw (+0Ah its matrix, +0Eh bit 0 lit).
+const MESH_FACES: u32 = 0x31a74;
+const MESH_DONE: u32 = 0x31f92;
+const MODEL_VERTS: u32 = 0x138da0;
+/// The model's position in the view (`20ad0` adds it after the matrix).
+const MODEL_POS: u32 = 0x10ec90;
+const MODEL_TEX: &str = "OBJECTS\\DATA\\TEX0-0.DAT";
+const MODEL_TAB: &str = "OBJECTS\\DATA\\TEX0-0.TAB";
+
+// the sprites (`46220`: a sprite blit; called for sprite records by `47ad0`, for shadows by `484c0`)
+const SPRITE_REC: u32 = 0x47ad0;
+const SHADOW_REC: u32 = 0x484c0;
+const BLIT: u32 = 0x46220;
+/// Return addresses of the two calls of `46220`.
+const BLIT_FROM_SPRITE: u32 = 0x484ad;
+const BLIT_FROM_SHADOW: u32 = 0x4867b;
+const SPR_SRC: u32 = 0x155cc8;
+const SPR_PITCH: u32 = 0x155cbc;
+const SPR_SRC_W: u32 = 0x155cc0;
+const SPR_SRC_H: u32 = 0x155cc4;
+const SPR_X: u32 = 0x155cb0;
+const SPR_Y: u32 = 0x155cb4;
+const SPR_W: u32 = 0x155ca8;
+const SPR_H: u32 = 0x155cac;
+const SPR_UPRIGHT: u32 = 0x155c9c;
+const SPR_VARIANT: u32 = 0x155ccc;
+const SPR_SHADE: u32 = 0x155cb8;
+/// The view's roll for sprites: sine, cosine (16.16).
+const SPR_SIN: u32 = 0x155c5c;
+const SPR_COS: u32 = 0x155c60;
+/// The game's blend table: `[a << 8 | b]` is the colour of a over b.
+const GHOST: u32 = 0x159cf8;
+/// The sprites' atlas (index and alpha texels).
+const ATLAS_W: u32 = 1024;
+const ATLAS_H: u32 = 512;
+
 fn rd(a: u32) -> u32 {
     unsafe { mem::rd32(a) }
 }
@@ -112,6 +151,12 @@ const SKIP_KEY: u8 = 254;
 pub fn install(m: &mut Machine) -> Result<(), String> {
     let Some(md) = mode() else { return Ok(()) };
     m.install_observer("hio native: sky (the key under the native view)", SKY_AT, sky)?;
+    if !skip() {
+        m.install_observer("hio native: a model's faces (native, skipped under the native view)", MESH_FACES, model)?;
+        m.install_observer("hio native: a sprite record (its depth)", SPRITE_REC, sprite_rec)?;
+        m.install_observer("hio native: a shadow record (its depth)", SHADOW_REC, shadow_rec)?;
+        m.install_observer("hio native: a sprite (native, skipped under the native view)", BLIT, blit)?;
+    }
     if !fake() {
         m.install_observer("hio native: a cell's ground and blocks (skipped under the native view)", CELL_AT, cell)?;
         if !skip() {
@@ -308,6 +353,8 @@ impl Builder<'_> {
 struct Built {
     scene: SceneData,
     sky_texture: Option<u32>,
+    models: Option<ModelTex>,
+    sprites: Option<SpriteTex>,
     /// Material of each tile.
     mats: Vec<Option<u32>>,
     uv: Vec<[[f32; 2]; 4]>,
@@ -372,8 +419,17 @@ fn build(m: &Machine) -> Option<Built> {
         scene.textures.push(TextureData { width: 256, height: 256, format: TexFormat::Indexed8 { palette: pal.clone() }, pixels: px, mipmaps: Mipmaps::None, key: None });
         scene.textures.len() as u32 - 1
     });
-    let summary = format!("level {base:#x}: {} tiles, sky {}, {} ms", scene.materials.len(), sky_texture.is_some(), started.elapsed().as_millis());
-    Some(Built { scene, sky_texture, mats, uv: uv_entries(m), summary })
+    let models = model_texture(m, &mut scene, &pal);
+    let sprites = sprite_texture(m, &mut scene, &pal);
+    let summary = format!(
+        "level {base:#x}: {} tiles, sky {}, models {}, sprites {:?}, {} ms",
+        mats.iter().flatten().count(),
+        sky_texture.is_some(),
+        models.is_some(),
+        sprites.as_ref().map(|s| s.ghost),
+        started.elapsed().as_millis()
+    );
+    Some(Built { scene, sky_texture, models, sprites, mats, uv: uv_entries(m), summary })
 }
 
 /// The world as the engine has it now: the cells within `radius` of the camera's cell (columns wrap, rows outside
@@ -403,6 +459,416 @@ fn world_mesh(m: &Machine, b: &Built, fs: &FrameState, radius: i32) -> Option<(F
 }
 
 // ---------------------------------------------------------------------------------------------------------------
+// The models
+
+/// The models' texture (`OBJECTS\DATA\TEX0-0`, the detailed set the game uses at 640 x 480; `TEX0-1` is its
+/// quarter-detail one), a row of indices 0..255 added under it for the flat faces, through the shade table.
+struct ModelTex {
+    opaque: u32,
+    keyed: u32,
+    /// Per region (`.TAB`: 6 bytes, the offset in the texture and the size): texel x, y.
+    regions: Vec<[u32; 2]>,
+    /// The texture's rows (the index row is the last).
+    rows: u32,
+}
+
+/// The models' texture and its two materials (opaque, and index 0 see-through for faces of types 3 and 6) with the
+/// shade table (four textures of the same size, the table in their top left 64 x 64).
+fn model_texture(m: &Machine, scene: &mut SceneData, pal: &[u32; 256]) -> Option<ModelTex> {
+    let px = miles::read_game_file(m, MODEL_TEX)?;
+    let tab = miles::read_game_file(m, MODEL_TAB)?;
+    if px.len() < 256 || px.len() % 256 != 0 || tab.len() < 6 {
+        crate::warn!("hio native: the models' texture ({} bytes) or its table ({} bytes) is not as expected", px.len(), tab.len());
+        return None;
+    }
+    let rows = px.len() as u32 / 256 + 1;
+    let mut tex = px;
+    tex.extend(0..=255u8);
+    let regions = tab.chunks_exact(6).map(|e| {
+        let off = u32::from_le_bytes([e[0], e[1], e[2], e[3]]);
+        [off & 255, off >> 8]
+    });
+    let shades = m.img.link(SHADES);
+    let table = scene.textures.len() as u32;
+    for k in 0..4u32 {
+        let mut t = vec![0u8; 256 * rows as usize];
+        for row in 0..64u32 {
+            for col in 0..64u32 {
+                t[(256 * row + col) as usize] = rd8(shades + 256 * row + 64 * k + col) as u8;
+            }
+        }
+        scene.textures.push(TextureData { width: 256, height: rows, format: TexFormat::Indexed8 { palette: Box::new(*pal) }, pixels: t, mipmaps: Mipmaps::None, key: None });
+    }
+    scene.textures.push(TextureData { width: 256, height: rows, format: TexFormat::Intensity8, pixels: tex, mipmaps: Mipmaps::None, key: None });
+    let t = scene.textures.len() as u32 - 1;
+    let opaque = scene.materials.len() as u32;
+    scene.materials.push(Material { wrap: [Wrap::Clamp; 2], combine: Combine::Lookup { table }, ..Material::opaque(t) });
+    scene.materials.push(Material { wrap: [Wrap::Clamp; 2], combine: Combine::Lookup { table }, ..Material::chroma_key(t, 0) });
+    Some(ModelTex { opaque, keyed: opaque + 1, regions: regions.collect(), rows })
+}
+
+/// A frame's models as the game draws them (`31920`), in the scene around the camera.
+struct Models {
+    origin: [f64; 3],
+    /// The camera's matrix (Q14): the view back to the scene is its transpose.
+    cam: [f64; 9],
+    verts: Vec<Vertex>,
+    opaque: Vec<u32>,
+    keyed: Vec<u32>,
+    mats: (u32, u32),
+    faces: u32,
+    /// The view's centre and focal length (sprites are placed by their screen corners).
+    centre: [f64; 2],
+    focal: f64,
+    /// Sprites: depth, corners, blended.
+    sprites: Vec<(f64, [Vertex; 4], bool)>,
+    sprite_mats: (u32, u32),
+}
+
+impl Models {
+    fn new(fs: &FrameState) -> Models {
+        Models {
+            origin: [LIFT * fs.pos[0] as f64, LIFT * fs.pos[2] as f64, -LIFT * fs.pos[1] as f64],
+            cam: fs.matrix.map(|v| v as f64),
+            verts: Vec::new(),
+            opaque: Vec::new(),
+            keyed: Vec::new(),
+            mats: (0, 0),
+            faces: 0,
+            centre: [fs.centre[0] as f64, fs.centre[1] as f64],
+            focal: (fs.focal as f64).max(1.0),
+            sprites: Vec::new(),
+            sprite_mats: (0, 0),
+        }
+    }
+
+    /// The scene point of a view point (the engine's view: y up).
+    fn scene(&self, e: [f64; 3]) -> [f32; 3] {
+        let c = &self.cam;
+        std::array::from_fn(|j| ((c[j] * e[0] + c[3 + j] * e[1] + c[6 + j] * e[2]) / 16384.0) as f32)
+    }
+
+    /// A sprite about to be blitted (`46220(anchor)`, its parameters in `155c..`) at view depth `z`: its texels into
+    /// the atlas, a quad where the game puts it (upright: the rectangle; else turned with the view's roll, as
+    /// shadows are), pulled toward the camera. Variants (`461b8`): 0 plain, 1 shaded by the row `[155cb8] >> 8`, 2 / 3 the blend table
+    /// (sprite over / under what is there: alpha blending by the table's weight), 6 / 7 the same, shaded, 4 / 5 the
+    /// blend table with a fixed colour (worked out here). Index 0 is a hole. False: not taken (the game draws it).
+    fn sprite(&mut self, m: &Machine, st: &SpriteTex, atlas: &mut Atlas, anchor: u32, z: f64, shadow: bool) -> bool {
+        let l = |a: u32| m.img.link(a);
+        let src = rd(l(SPR_SRC));
+        let pitch = rd(l(SPR_PITCH)) as i32;
+        let (sw, sh) = (rd(l(SPR_SRC_W)) as i32, rd(l(SPR_SRC_H)) as i32);
+        let (x, y) = (rd(l(SPR_X)) as i32, rd(l(SPR_Y)) as i32);
+        let (w, h) = (rd(l(SPR_W)) as i32, rd(l(SPR_H)) as i32);
+        let upright = rd8(l(SPR_UPRIGHT)) != 0;
+        let variant = rd(l(SPR_VARIANT));
+        let row = ((rd(l(SPR_SHADE)) as i32) >> 8).clamp(0, 63) as u32;
+        let (sn, cs) = (rd(l(SPR_SIN)) as i32, rd(l(SPR_COS)) as i32);
+        let aw = sw.unsigned_abs();
+        if variant > 7 || aw == 0 || aw > 512 || sh <= 0 || sh > 512 || pitch <= 0 || w <= 0 || h <= 0 || z < 16.0 {
+            return false;
+        }
+        let start = if sw < 0 { src.wrapping_sub(aw - 1) } else { src };
+        if !mem::readable(start, pitch as u32 * (sh as u32 - 1) + aw) {
+            return false;
+        }
+        let ghost = l(GHOST);
+        let mut px = Vec::with_capacity((aw * sh as u32) as usize);
+        for j in 0..sh as u32 {
+            px.extend_from_slice(unsafe { mem::slice(start + pitch as u32 * j, aw) });
+        }
+        if variant == 4 || variant == 5 {
+            for v in px.iter_mut().filter(|v| **v != 0) {
+                *v = rd8(ghost + if variant == 4 { 0x400 | *v as u32 } else { (*v as u32) << 8 | 5 }) as u8;
+            }
+        }
+        let mut key: u64 = 0xcbf2_9ce4_8422_2325 ^ ((aw as u64) << 32 | sh as u64);
+        for c in px.chunks(8) {
+            let mut b = [0u8; 8];
+            b[..c.len()].copy_from_slice(c);
+            key = (key ^ u64::from_le_bytes(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+        let Some([ax, ay, _, _]) = atlas.place(key, aw, sh as u32, &px) else { return false };
+        // the screen corners (top left, top right, bottom right, bottom left)
+        let (xf, yf, wf, hf) = (x as f64, y as f64, w as f64, h as f64);
+        let corners: [[f64; 2]; 4] = if upright {
+            let a = (w + h) >> 2;
+            let (c, s) = (((cs as i64 * a as i64) >> 16) as i32, ((sn as i64 * a as i64) >> 16) as i32);
+            let (x0, y0) = match anchor {
+                1 => (x - s - a, y - c - a),
+                2 => (x + s - a, y + c - a),
+                _ => (x, y),
+            };
+            let (x0, y0) = (x0 as f64, y0 as f64);
+            [[x0, y0], [x0 + wf, y0], [x0 + wf, y0 + hf], [x0, y0 + hf]]
+        } else {
+            let (s, c) = (sn as f64 / 65536.0, cs as f64 / 65536.0);
+            let (u, v) = ([c, -s], [s, c]);
+            let p0 = match anchor {
+                0 | 2 => [xf - wf / 2.0 * u[0], yf - wf / 2.0 * u[1]],
+                1 => [xf - wf / 2.0 * u[0] - hf * v[0], yf - wf / 2.0 * u[1] - hf * v[1]],
+                _ => [xf, yf],
+            };
+            [p0, [p0[0] + wf * u[0], p0[1] + wf * u[1]], [p0[0] + wf * u[0] + hf * v[0], p0[1] + wf * u[1] + hf * v[1]], [p0[0] + hf * v[0], p0[1] + hf * v[1]]]
+        };
+        // pulled toward the camera, as the game sorts them over the world (painter's order by depth: the cells a
+        // sprite stands on are drawn before it): sprites by a cell (800h) and half their size, shadows (the game
+        // sorts them a cell nearer, `479c5`) by two cells and their size
+        let size = wf.max(hf) * z / self.focal;
+        let zp = (z - if shadow { 4096.0 + size } else { 2048.0 + size / 2.0 }).max(70.0);
+        let (u0, u1) = (ax as f32 / ATLAS_W as f32, (ax + aw) as f32 / ATLAS_W as f32);
+        let (u0, u1) = if sw < 0 { (u1, u0) } else { (u0, u1) };
+        let (v0, v1) = (ay as f32 / ATLAS_H as f32, (ay + sh as u32) as f32 / ATLAS_H as f32);
+        let uvs = [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+        let r = if matches!(variant, 1 | 6 | 7) { (row * 4).min(255) as u8 } else { 128 };
+        let blend = matches!(variant, 2 | 3 | 6 | 7);
+        let alpha = match variant {
+            2 | 6 => st.ghost,
+            3 | 7 => 1.0 - st.ghost,
+            _ => 1.0,
+        };
+        let a = (alpha * 255.0).round().clamp(0.0, 255.0) as u8;
+        let vs: [Vertex; 4] = std::array::from_fn(|k| {
+            let [sx, sy] = corners[k];
+            let e = [(sx - self.centre[0]) * zp / self.focal, (self.centre[1] - sy) * zp / self.focal, zp];
+            Vertex { pos: self.scene(e), normal: [0.0; 3], uv: uvs[k], color: [r, r, r, a] }
+        });
+        self.sprite_mats = (st.plain, st.blend);
+        self.sprites.push((zp, vs, blend));
+        true
+    }
+
+    /// A mesh about to be drawn (`MESH_FACES`): its faces the game would draw (facing the camera; types 0 and 4
+    /// flat, 2, 3, 5, 6 textured, 3 and 6 with index 0 see-through, 1 none) with the game's colours: textured at
+    /// shade 32 (the texel as it is), type 0 its index, type 4 its index at shade 64 - the mean of its corners'
+    /// (the mesh's byte per vertex, plus the light when lit, / 4), as `22d9f`.
+    fn add(&mut self, m: &Machine, tex: &ModelTex, f: &HookFrame) {
+        let l = |a: u32| m.img.link(a);
+        let (mesh, light, draw) = (f.stack(0), f.stack(4), f.stack(11));
+        if !mem::readable(mesh, 0x16) || !mem::readable(draw, 0x10) {
+            return;
+        }
+        let (nf, nv, faces, bytes) = (rd16(mesh + 2), rd16(mesh + 4), rd(mesh + 6), rd(mesh + 0x12));
+        let matp = rd(draw + 0xa);
+        let lit = rd8(draw + 0xe) & 1 != 0;
+        if nv == 0 || nv > 256 || !mem::readable(faces, 12 * nf) || !mem::readable(matp, 36) || !mem::readable(bytes, nv) || (lit && !mem::readable(light, 8 * nv)) {
+            return;
+        }
+        let mx: [f64; 9] = std::array::from_fn(|k| rd(matp + 4 * k as u32) as i32 as f64);
+        let pos: [f64; 3] = std::array::from_fn(|k| rd(l(MODEL_POS) + 4 * k as u32) as i32 as f64);
+        let view: Vec<[f64; 3]> = (0..nv)
+            .map(|i| {
+                let b = l(MODEL_VERTS) + 0x1c * i;
+                let o = [rd(b + 0x10) as i32 as f64, rd(b + 0x14) as i32 as f64, rd(b + 0x18) as i32 as f64];
+                std::array::from_fn(|k| (mx[3 * k] * o[0] + mx[3 * k + 1] * o[1] + mx[3 * k + 2] * o[2]) / 16384.0 + pos[k])
+            })
+            .collect();
+        let shade = |v: u32| -> u32 {
+            let s = rd8(bytes + v) as i32 + if lit { rd16s(light + 8 * v + 6) } else { 0 };
+            (s >> 2) as u8 as u32
+        };
+        self.mats = (tex.opaque, tex.keyed);
+        let (h, ramp) = (tex.rows as f32, (tex.rows - 1) as f32 + 0.5);
+        let mut p = faces;
+        for _ in 0..nf {
+            let (ty, face) = (rd8(p), p);
+            p += if matches!(ty, 2 | 3 | 5 | 6) { 12 } else { 6 };
+            let v = [rd8(face + 2), rd8(face + 3), rd8(face + 4)];
+            if ty == 1 || ty > 6 || v.iter().any(|&i| i >= nv) {
+                continue;
+            }
+            let q = v.map(|i| view[i as usize]);
+            // facing the camera as `20f00` has it on the screen (y up in the view): det(q0, q1, q2) < 0
+            let det = q[0][0] * (q[1][1] * q[2][2] - q[1][2] * q[2][1]) - q[0][1] * (q[1][0] * q[2][2] - q[1][2] * q[2][0]) + q[0][2] * (q[1][0] * q[2][1] - q[1][1] * q[2][0]);
+            if det >= 0.0 || q.iter().all(|e| e[2] < 1.0) {
+                continue;
+            }
+            let k = rd8(face + 5);
+            let (uv, row): ([[f32; 2]; 3], u32) = match ty {
+                0 | 4 => {
+                    let row = if ty == 0 { 32 } else { 64u32.saturating_sub((shade(v[0]) + shade(v[1]) + shade(v[2])) / 3) };
+                    ([[(k as f32 + 0.5) / 256.0, ramp / h]; 3], row)
+                }
+                _ => {
+                    let Some(&[x, y]) = tex.regions.get(k as usize) else { continue };
+                    (std::array::from_fn(|j| [(x + rd8(face + 6 + 2 * j as u32)) as f32 / 256.0, (y + rd8(face + 7 + 2 * j as u32)) as f32 / h]), 32)
+                }
+            };
+            let r = (row * 4).min(255) as u8;
+            let base = self.verts.len() as u32;
+            for j in 0..3 {
+                self.verts.push(Vertex { pos: self.scene(q[j]), normal: [0.0; 3], uv: uv[j], color: [r, r, r, 255] });
+            }
+            let list = if matches!(ty, 3 | 6) { &mut self.keyed } else { &mut self.opaque };
+            list.extend([base, base + 1, base + 2]);
+            self.faces += 1;
+        }
+    }
+
+    fn mesh(mut self) -> FrameMesh {
+        // sprites: plain ones, then the blended far to near (as the game draws them)
+        self.sprites.sort_by(|a, b| a.2.cmp(&b.2).then(b.0.total_cmp(&a.0)));
+        let (mut plain, mut blended) = (Vec::new(), Vec::new());
+        for (_, q, blend) in &self.sprites {
+            let base = self.verts.len() as u32;
+            self.verts.extend_from_slice(q);
+            let list = if *blend { &mut blended } else { &mut plain };
+            list.extend([base, base + 1, base + 2, base + 2, base + 3, base]);
+        }
+        let mut mesh = Mesh { vertices: self.verts, ..Default::default() };
+        for (list, mat) in [(self.opaque, self.mats.0), (self.keyed, self.mats.1), (plain, self.sprite_mats.0), (blended, self.sprite_mats.1)] {
+            if !list.is_empty() {
+                let s0 = mesh.indices.len() as u32;
+                mesh.indices.extend(list);
+                mesh.ranges.push(MeshRange { material: mat, indices: s0..mesh.indices.len() as u32 });
+            }
+        }
+        FrameMesh { origin: self.origin, mesh }
+    }
+}
+
+/// The sprites' atlas (`ATLAS_W` x `ATLAS_H` index and alpha texels) and its materials (plain: index 0 a hole;
+/// blended) with the shade table (as the models'); `ghost`: the blend table's weight of its first colour.
+struct SpriteTex {
+    tex: u32,
+    plain: u32,
+    blend: u32,
+    ghost: f32,
+}
+
+fn sprite_texture(m: &Machine, scene: &mut SceneData, pal: &[u32; 256]) -> Option<SpriteTex> {
+    let g = m.img.link(GHOST);
+    if !mem::readable(g, 65536) {
+        return None;
+    }
+    // the blend table's colour of a over b, as w a + (1 - w) b (least squares)
+    let rgb = |i: u32| [(pal[i as usize] >> 16) & 255, (pal[i as usize] >> 8) & 255, pal[i as usize] & 255].map(|v| v as f64);
+    let (mut num, mut den) = (0.0, 0.0);
+    for a in (1..256u32).step_by(3) {
+        for b in (1..256u32).step_by(5) {
+            let (ca, cb, ct) = (rgb(a), rgb(b), rgb(rd8(g + (a << 8 | b))));
+            for k in 0..3 {
+                num += (ct[k] - cb[k]) * (ca[k] - cb[k]);
+                den += (ca[k] - cb[k]) * (ca[k] - cb[k]);
+            }
+        }
+    }
+    let ghost = if den > 0.0 { (num / den).clamp(0.0, 1.0) as f32 } else { 0.5 };
+    let shades = m.img.link(SHADES);
+    let table = scene.textures.len() as u32;
+    for k in 0..4u32 {
+        let mut t = vec![0u8; (ATLAS_W * ATLAS_H) as usize];
+        for row in 0..64u32 {
+            for col in 0..64u32 {
+                t[(ATLAS_W * row + col) as usize] = rd8(shades + 256 * row + 64 * k + col) as u8;
+            }
+        }
+        scene.textures.push(TextureData { width: ATLAS_W, height: ATLAS_H, format: TexFormat::Indexed8 { palette: Box::new(*pal) }, pixels: t, mipmaps: Mipmaps::None, key: None });
+    }
+    scene.textures.push(TextureData { width: ATLAS_W, height: ATLAS_H, format: TexFormat::AlphaIntensity88, pixels: vec![0; (2 * ATLAS_W * ATLAS_H) as usize], mipmaps: Mipmaps::None, key: None });
+    let tex = scene.textures.len() as u32 - 1;
+    let plain = scene.materials.len() as u32;
+    scene.materials.push(Material { wrap: [Wrap::Clamp; 2], combine: Combine::Lookup { table }, ..Material::chroma_key(tex, 0) });
+    scene.materials.push(Material { wrap: [Wrap::Clamp; 2], combine: Combine::Lookup { table }, transparency: Transparency::Blended(Blend::ALPHA), ..Material::opaque(tex) });
+    Some(SpriteTex { tex, plain, blend: plain + 1, ghost })
+}
+
+/// The sprites' texels, packed in rows (a texel apart); started over when full.
+#[derive(Default)]
+struct Atlas {
+    map: HashMap<u64, [u32; 4]>,
+    x: u32,
+    y: u32,
+    row_h: u32,
+    /// Index, alpha.
+    pixels: Vec<u8>,
+    dirty: bool,
+    resets: u32,
+}
+
+impl Atlas {
+    fn place(&mut self, key: u64, w: u32, h: u32, px: &[u8]) -> Option<[u32; 4]> {
+        if let Some(r) = self.map.get(&key) {
+            return Some(*r);
+        }
+        if w + 1 > ATLAS_W || h + 1 > ATLAS_H || px.len() < (w * h) as usize {
+            return None;
+        }
+        if self.pixels.is_empty() {
+            self.pixels = vec![0; (2 * ATLAS_W * ATLAS_H) as usize];
+        }
+        if self.x + w + 1 > ATLAS_W {
+            (self.x, self.y, self.row_h) = (0, self.y + self.row_h, 0);
+        }
+        if self.y + h + 1 > ATLAS_H {
+            self.map.clear();
+            self.pixels.fill(0);
+            (self.x, self.y, self.row_h) = (0, 0, 0);
+            self.resets += 1;
+        }
+        let (x, y) = (self.x, self.y);
+        for j in 0..h {
+            for i in 0..w {
+                let v = px[(j * w + i) as usize];
+                let o = (2 * ((y + j) * ATLAS_W + x + i)) as usize;
+                self.pixels[o] = v;
+                self.pixels[o + 1] = if v == 0 { 0 } else { 255 };
+            }
+        }
+        self.x += w + 1;
+        self.row_h = self.row_h.max(h + 1);
+        self.dirty = true;
+        let r = [x, y, w, h];
+        self.map.insert(key, r);
+        Some(r)
+    }
+}
+
+/// A sprite record (`47ad0`) or a shadow's (`484c0`): the depth of the sprite `46220` draws for it.
+fn sprite_rec(_: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
+    with_native(|n| n.sprite_rec = Some((BLIT_FROM_SPRITE, f.stack(1))));
+    HookResult::Resume(tramp)
+}
+
+fn shadow_rec(_: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
+    with_native(|n| n.sprite_rec = Some((BLIT_FROM_SHADOW, f.stack(1))));
+    HookResult::Resume(tramp)
+}
+
+/// A sprite of a sprite or shadow record: kept for the native view (and not drawn by the game under it).
+fn blit(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
+    let (ret, anchor) = (f.stack(0), f.stack(1));
+    let mm: &Machine = m;
+    let taken = with_native(|n| {
+        let Native { models, built, atlas, drawing, sprite_rec, .. } = n;
+        let Some((from, rec)) = *sprite_rec else { return false };
+        let (Some(md), Some((_, b))) = (models.as_mut(), built.as_ref()) else { return false };
+        let Some(st) = b.sprites.as_ref() else { return false };
+        if ret != mm.img.link(from) || !mem::readable(rec, 0x18) {
+            return false;
+        }
+        // the record (`47820`): its point on the screen and its distance d = z + (|x| + |y|) / 4 (`20ad0`)
+        let at = if from == BLIT_FROM_SPRITE { 0xc } else { 8 };
+        let (sx, sy, d) = (rd(rec + at) as i32 as f64, rd(rec + at + 4) as i32 as f64, rd(rec + at + 8) as i32 as f64);
+        let z = d / (1.0 + ((sx - md.centre[0]).abs() + (sy - md.centre[1]).abs()) / (4.0 * md.focal));
+        md.sprite(mm, st, atlas, anchor, z, from == BLIT_FROM_SHADOW) && *drawing
+    });
+    if taken { HookResult::Return(0) } else { HookResult::Resume(tramp) }
+}
+
+/// A model's faces: kept for the native view (and not drawn by the game under it).
+fn model(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
+    let mm: &Machine = m;
+    let skip = with_native(|n| {
+        let (Some(md), Some((_, b))) = (n.models.as_mut(), n.built.as_ref()) else { return false };
+        let Some(tex) = b.models.as_ref() else { return false };
+        md.add(mm, tex, f);
+        n.drawing
+    });
+    if skip { HookResult::Resume(m.img.link(MESH_DONE)) } else { HookResult::Resume(tramp) }
+}
+
+// ---------------------------------------------------------------------------------------------------------------
 // The frames
 
 /// A drawn frame's view, kept at its sky.
@@ -428,9 +894,23 @@ struct Native {
     failed: bool,
     pal_hash: u64,
     pal_same: u32,
-    /// The frame drawn since the last shown picture, and the last one.
-    pending: Option<(FrameState, FrameMesh)>,
-    last: Option<(FrameState, FrameMesh)>,
+    /// The frame drawn since the last shown picture (its world, then its models), and the last one.
+    pending: Option<(FrameState, Vec<FrameMesh>)>,
+    last: Option<(FrameState, Vec<FrameMesh>)>,
+    /// The models of the frame being drawn.
+    models: Option<Models>,
+    /// The sprite record whose sprite is drawn next: (`46220`'s return address, the record).
+    sprite_rec: Option<(u32, u32)>,
+    atlas: Atlas,
+    /// Sprites (plain, blended) of the last frame taken; pictures written (`SR_HIO_CPU` with frame 0).
+    frame_sprites: (usize, usize),
+    written: u32,
+    /// The palette of the last frame with a world (the last frame is shown again only under it: menus have their
+    /// own palette and may use the key index); the native view was drawn at the last picture; pictures still to clear
+    /// (the view beyond the picture, widescreen, keeps the last frame otherwise).
+    last_pal: u64,
+    native_on: bool,
+    clears_due: u32,
     drawing: bool,
     /// Uses of each index in the race's pictures before the native view starts; the key chosen.
     seen: Vec<u64>,
@@ -440,6 +920,21 @@ struct Native {
 }
 
 static NATIVE: Mutex<Option<Native>> = Mutex::new(None);
+
+impl Native {
+    /// The frame drawn since the last shown picture, its models added.
+    fn take_pending(&mut self) -> Option<(FrameState, Vec<FrameMesh>)> {
+        let mut p = self.pending.take()?;
+        if let Some(md) = self.models.take() {
+            self.frame_sprites = (md.sprites.iter().filter(|s| !s.2).count(), md.sprites.iter().filter(|s| s.2).count());
+            let mesh = md.mesh();
+            if !mesh.mesh.vertices.is_empty() {
+                p.1.push(mesh);
+            }
+        }
+        Some(p)
+    }
+}
 
 fn with_native<R>(f: impl FnOnce(&mut Native) -> R) -> R {
     let mut g = NATIVE.lock().unwrap();
@@ -520,7 +1015,10 @@ fn sky(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
     if need {
         if let Some(b) = build(m) {
             crate::info!("hio native: scene: {}", b.summary);
-            with_native(|n| n.built = key.map(|k| (k, b)));
+            with_native(|n| {
+                n.built = key.map(|k| (k, b));
+                n.atlas = Atlas::default();
+            });
         }
     }
     let st = frame_state(m, f.eax);
@@ -539,9 +1037,9 @@ fn sky(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
                 if n.frames % 300 == 0 {
                     crate::debug!("hio native: frame {}: {faces} faces, {} vertices around {:?}", n.frames, mesh.mesh.vertices.len(), st.pos);
                 }
-                n.pending = Some((st, mesh.clone()));
-                n.last = Some((st, mesh));
+                n.pending = Some((st, vec![mesh]));
             }
+            n.models = Some(Models::new(&st));
         }
         n.drawing.then(|| n.key.unwrap())
     });
@@ -568,7 +1066,7 @@ fn rgb(pal: &[[u8; 3]; 256], i: u8) -> u32 {
 }
 
 /// The native view of a frame: the engine's camera, projection, fog and sky, the world around it.
-fn frame_data(fs: &FrameState, world: FrameMesh, sky_tex: Option<u32>, dac: &[[u8; 3]; 256]) -> FrameData {
+fn frame_data(fs: &FrameState, meshes: Vec<FrameMesh>, sky_tex: Option<u32>, dac: &[[u8; 3]; 256]) -> FrameData {
     let q = 1.0 / 16384.0;
     let mm = fs.matrix.map(|v| v as f32 * q);
     let rot = [mm[0], mm[1], mm[2], -mm[3], -mm[4], -mm[5], mm[6], mm[7], mm[8]];
@@ -589,7 +1087,7 @@ fn frame_data(fs: &FrameState, world: FrameMesh, sky_tex: Option<u32>, dac: &[[u
         fog: Some(Fog::linear(fog_rgb, fs.fade, fs.far)),
         sky,
     };
-    FrameData { views: vec![view], meshes: vec![world], ..Default::default() }
+    FrameData { views: vec![view], meshes, ..Default::default() }
 }
 
 /// At every shown picture (`vga::frame`): upload a new scene, choose the key, draw the native view of the frame
@@ -598,7 +1096,12 @@ fn underlay(b: &mut dyn crate::glide::Backend, size: (u32, u32), pixels: &mut [u
     let mut g = NATIVE.lock().unwrap();
     let n = g.get_or_insert_with(Native::default);
     n.shown += 1;
-    let pending = n.pending.take();
+    let pending = n.take_pending();
+    let pal = palette_hash();
+    if pending.is_some() {
+        n.last = pending.clone();
+        n.last_pal = pal;
+    }
     if n.key.is_none() {
         // the race's own pictures (a world was drawn for them) before the native view
         if pending.is_some() {
@@ -628,16 +1131,39 @@ fn underlay(b: &mut dyn crate::glide::Backend, size: (u32, u32), pixels: &mut [u
         }
     }
     let k = n.key?;
-    let (fs, world) = match pending.filter(|_| n.uploaded.is_some()) {
-        Some(p) => p,
-        None if n.uploaded.is_some() && pixels.iter().any(|&i| i == k) => n.last.clone()?,
-        None => return None,
+    let shown = match pending.filter(|_| n.uploaded.is_some()) {
+        Some(p) => Some(p),
+        None if n.uploaded.is_some() && pal == n.last_pal && pixels.iter().any(|&i| i == k) => n.last.clone(),
+        None => None,
     };
-    if fs.size != size {
+    let Some((fs, world)) = shown.filter(|p| p.0.size == size) else {
+        // not native (a menu): clear what the native view left (both buffers and one more)
+        if std::mem::take(&mut n.native_on) {
+            n.clears_due = 3;
+        }
+        if n.clears_due > 0 {
+            n.clears_due -= 1;
+            if let Some((fs, _)) = &n.last {
+                let mut fd = frame_data(fs, Vec::new(), None, &crate::vga::palette());
+                fd.views[0].clear = Some([0, 0, 0, 255]);
+                fd.views[0].fog = None;
+                fd.views[0].sky = None;
+                if let Err(e) = b.native_frame(&fd).and_then(|_| b.native_view(&fd, 0).map(|_| ())) {
+                    crate::warn!("hio native: clearing: {e}");
+                }
+            }
+        }
         return None;
-    }
+    };
+    n.native_on = true;
     let sky_tex = n.built.as_ref().and_then(|b| b.1.sky_texture);
-    let fd = frame_data(&fs, world, sky_tex, &crate::vga::palette());
+    let mut fd = frame_data(&fs, world, sky_tex, &crate::vga::palette());
+    if n.atlas.dirty {
+        if let Some(st) = n.built.as_ref().and_then(|b| b.1.sprites.as_ref()) {
+            fd.texture_updates.push((st.tex, n.atlas.pixels.clone()));
+        }
+        n.atlas.dirty = false;
+    }
     if let Err(e) = b.native_frame(&fd).and_then(|_| b.native_view(&fd, 0).map(|_| ())) {
         crate::warn!("hio native: {e}");
         return None;
@@ -669,11 +1195,20 @@ pub fn present(_m: &Machine) {
     let mut g = NATIVE.lock().unwrap();
     let n = g.get_or_insert_with(Native::default);
     n.shown += 1;
-    let Some((fs, world)) = n.pending.take() else { return };
-    let Some((_, built)) = &n.built else { return };
-    if !frames.contains(&n.shown) {
+    let Some((fs, world)) = n.take_pending() else { return };
+    let atlas = n.atlas.pixels.clone();
+    let Some((_, built)) = &mut n.built else { return };
+    if let Some(t) = built.sprites.as_ref().map(|s| s.tex as usize) {
+        if !atlas.is_empty() {
+            built.scene.textures[t].pixels = atlas;
+        }
+    }
+    // frame 0 in the list: every 25th frame with blended sprites, 12 at most
+    let auto = frames.contains(&0) && n.frame_sprites.1 > 0 && n.written < 12 && n.shown % 25 == 0;
+    if !frames.contains(&n.shown) && !auto {
         return;
     }
+    n.written += 1;
     let Some((w, h, px)) = crate::vga::picture() else { return };
     let dac = crate::vga::palette();
     let e = |v: u8| ((v as u32 & 63) << 2 | (v as u32 & 63) >> 4) as u8;
@@ -690,7 +1225,7 @@ pub fn present(_m: &Machine) {
         out.extend([(c >> 16) as u8, (c >> 8) as u8, c as u8]);
     }
     let _ = std::fs::write(dir.join(format!("cpu{}.ppm", n.shown)), &out);
-    crate::info!("hio native: pictures of frame {} written (camera {:?}, matrix {:?}, focal {})", n.shown, fs.pos, fs.matrix, fs.focal);
+    crate::info!("hio native: pictures of frame {} written (camera {:?}, matrix {:?}, focal {}, sprites {:?})", n.shown, fs.pos, fs.matrix, fs.focal, n.frame_sprites);
 }
 
 fn texel(t: &TextureData, s: f32, u: f32) -> u32 {
@@ -704,7 +1239,7 @@ fn texel(t: &TextureData, s: f32, u: f32) -> u32 {
     }
 }
 
-type CpuVertex = ([f64; 3], [f32; 2], [f64; 3]);
+type CpuVertex = ([f64; 3], [f32; 2], [f64; 4]);
 
 /// A triangle (view space) cut at depth `near`: none, one or two triangles.
 fn clip_near(t: &[CpuVertex; 3], near: f64) -> Vec<[CpuVertex; 3]> {
@@ -759,12 +1294,14 @@ fn cpu_render(sc: &SceneData, meshes: &[FrameMesh], v: &View, w: usize, h: usize
                 Combine::Lookup { table } => Some(table as usize),
                 _ => None,
             };
+            let keyed = matches!(mat.transparency, Transparency::ChromaKey { .. });
+            let blended = matches!(mat.transparency, Transparency::Blended(_));
             let idx = &mesh.indices[range.indices.start as usize..range.indices.end as usize];
             for t in idx.chunks_exact(3) {
                 let vs = [t[0], t[1], t[2]].map(|i| {
                     let vx = &mesh.vertices[i as usize];
                     let p = [fm.origin[0] + vx.pos[0] as f64, fm.origin[1] + vx.pos[1] as f64, fm.origin[2] + vx.pos[2] as f64];
-                    (to_view(p), vx.uv, [0, 1, 2].map(|k| vx.color[k] as f64 / 255.0))
+                    (to_view(p), vx.uv, [0, 1, 2, 3].map(|k| vx.color[k] as f64 / 255.0))
                 });
                 let near = cam.proj.near as f64;
                 if vs.iter().all(|(e, _, _)| e[2] < near || e[2] > cam.proj.far as f64) {
@@ -800,16 +1337,24 @@ fn cpu_render(sc: &SceneData, meshes: &[FrameMesh], v: &View, w: usize, h: usize
                         if z >= zb[y * w + x] {
                             continue;
                         }
-                        zb[y * w + x] = z;
+                        let mut alpha = 1.0f32;
                         let s = (b0 * sp[0].3 + b1 * sp[1].3 + b2 * sp[2].3) / iz;
                         let u = (b0 * sp[0].4 + b1 * sp[1].4 + b2 * sp[2].4) / iz;
-                        let k: [f32; 3] = std::array::from_fn(|i| ((b0 * sp[0].5[i] + b1 * sp[1].5[i] + b2 * sp[2].5[i]) / iz) as f32);
+                        let k: [f32; 4] = std::array::from_fn(|i| ((b0 * sp[0].5[i] + b1 * sp[1].5[i] + b2 * sp[2].5[i]) / iz) as f32);
                         let (s, u) = (s.clamp(0.0, 0.9999) as f32, u.clamp(0.0, 0.9999) as f32);
                         let mut ch: [f32; 3];
                         if let Some(tb) = lookup {
-                            let i = tex.pixels[(u * tex.height as f32) as usize * tex.width as usize + (s * tex.width as f32) as usize] as usize;
+                            let ti = (u * tex.height as f32) as usize * tex.width as usize + (s * tex.width as f32) as usize;
+                            let (i, ta) = match tex.format {
+                                TexFormat::AlphaIntensity88 => (tex.pixels[2 * ti] as usize, tex.pixels[2 * ti + 1] as f32 / 255.0),
+                                _ => (tex.pixels[ti] as usize, 1.0),
+                            };
+                            if (keyed && i == 0) || ta <= 0.0 {
+                                continue;
+                            }
+                            alpha = k[3] * ta;
                             let row = ((k[0] * 255.0 / 4.0) as usize).min(63);
-                            let c = sc.textures.get(tb + i / 64).map_or(0xff00ff, |t| texel(t, (i % 64) as f32 / 64.0 + 0.001, row as f32 / 64.0 + 0.001));
+                            let c = sc.textures.get(tb + i / 64).map_or(0xff00ff, |t| texel(t, ((i % 64) as f32 + 0.5) / t.width as f32, (row as f32 + 0.5) / t.height as f32));
                             ch = [(c >> 16) & 255, (c >> 8) & 255, c & 255].map(|v| v as f32);
                         } else {
                             let c = texel(tex, s, u);
@@ -823,6 +1368,15 @@ fn cpu_render(sc: &SceneData, meshes: &[FrameMesh], v: &View, w: usize, h: usize
                             for i in 0..3 {
                                 ch[i] += (fc[i] as f32 - ch[i]) * a;
                             }
+                        }
+                        if blended {
+                            let o = out[y * w + x];
+                            let d = [(o >> 16) & 255, (o >> 8) & 255, o & 255];
+                            for i in 0..3 {
+                                ch[i] = d[i] as f32 + (ch[i] - d[i] as f32) * alpha;
+                            }
+                        } else {
+                            zb[y * w + x] = z;
                         }
                         out[y * w + x] = (ch[0] as u32) << 16 | (ch[1] as u32) << 8 | ch[2] as u32;
                     }

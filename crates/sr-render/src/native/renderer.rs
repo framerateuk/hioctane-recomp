@@ -73,11 +73,14 @@ const F_STAND: u32 = 128;
 const F_NOFOG: u32 = 256;
 /// `Combine::Lookup`: the texel is an index into the shade table layers in `env` (uint bits).
 const F_LOOKUP: u32 = 512;
+const F_BILINEAR: u32 = 1024;
 
 const V_MIRROR: u32 = 1;
 const V_FADES: u32 = 2;
 const V_BACKING: u32 = 4;
 const V_DYN_FADES: u32 = 8;
+const V_LINEAR: u32 = 16;
+const V_GAME_FILTER: u32 = 32;
 
 /// Stencil classes the opaque pass leaves per pixel (the front-most opaque surface's):
 /// statics 0, moving instances (`FrameData::dynamics`, frame meshes) `ST_DYN`, and their
@@ -288,6 +291,10 @@ struct GpuScene {
     vb: ID3D11Buffer,
     ib: ID3D11Buffer,
     arrays: Vec<ID3D11ShaderResourceView>,
+    /// The arrays' textures (`FrameData::texture_updates`).
+    array_tex: Vec<ID3D11Texture2D>,
+    /// Per scene texture: its size, format and every variant packed: (array, layer, key, levels).
+    tex_variants: HashMap<u32, (u32, u32, TexFormat, Vec<(u16, u32, Option<u32>, u32)>)>,
     mat_srv: ID3D11ShaderResourceView,
     /// Per static instance: chunk slot, phase, scroll (`GpuStatic`).
     static_srv: ID3D11ShaderResourceView,
@@ -860,7 +867,7 @@ impl NativeRenderer {
             if mat_tex[i].is_some() || (table as usize + 4) > scene.textures.len() {
                 continue;
             }
-            if let Some((g, layers)) = packer.add_frames(scene, &[t, table, table + 1, table + 2, table + 3], None) {
+            if let Some((g, layers)) = packer.add_frames(scene, &[t, table, table + 1, table + 2, table + 3], key_of(m)) {
                 for k in [t, table, table + 1, table + 2, table + 3] {
                     referenced[k as usize] = true;
                 }
@@ -893,8 +900,19 @@ impl NativeRenderer {
             }
         }
         let mut arrays = Vec::with_capacity(packer.groups.len());
+        let mut array_tex = Vec::with_capacity(packer.groups.len());
         for ((w, h, _), layers) in &packer.groups {
-            arrays.push(create_array(&self.device, *w, *h, layers)?.1);
+            let (t, srv) = create_array(&self.device, *w, *h, layers)?;
+            arrays.push(srv);
+            array_tex.push(t);
+        }
+        let mut tex_variants: HashMap<u32, (u32, u32, TexFormat, Vec<(u16, u32, Option<u32>, u32)>)> = HashMap::new();
+        for (&(t, key, w, h, l), &(g, layer)) in &packer.variants {
+            let Some(tex) = scene.textures.get(t as usize) else { continue };
+            if (w, h) != (tex.width, tex.height) {
+                continue;
+            }
+            tex_variants.entry(t).or_insert_with(|| (tex.width, tex.height, tex.format.clone(), Vec::new())).3.push((g, layer, key, l));
         }
         stats.texture_arrays = arrays.len();
         stats.texture_bytes = packer.bytes;
@@ -923,6 +941,9 @@ impl NativeRenderer {
             }
             if m.combine == Combine::Replace {
                 flags |= F_REPLACE;
+            }
+            if m.bilinear {
+                flags |= F_BILINEAR;
             }
             if let Some(l) = mat_lookup[i] {
                 flags |= F_LOOKUP;
@@ -1042,6 +1063,8 @@ impl NativeRenderer {
             normal_srv,
             frame_srv,
             sky_layers,
+            array_tex,
+            tex_variants,
             mat_batch,
             mat_reflect: reflective,
             batches,
@@ -1061,6 +1084,21 @@ impl NativeRenderer {
     /// geometry. Call once before the frame's views.
     pub fn begin_frame(&mut self, frame: &FrameData) -> Result<(), String> {
         let Some(sc) = &self.scene else { return Ok(()) };
+        // new pixels for textures (converted as at upload, every packed variant of the texture's own size)
+        for (t, pixels) in &frame.texture_updates {
+            let Some((w, h, format, variants)) = sc.tex_variants.get(t) else { continue };
+            let td = TextureData { width: *w, height: *h, format: format.clone(), pixels: pixels.clone(), mipmaps: Mipmaps::None, key: None };
+            if td.pixels.len() < prepare::texel_bytes(&td) {
+                continue;
+            }
+            for &(g, layer, key, levels) in variants {
+                let Some(tex) = sc.array_tex.get(g as usize) else { continue };
+                let lv = prepare::texture_levels_as(&TextureData { mipmaps: if levels > 1 { Mipmaps::Generate } else { Mipmaps::None }, ..td.clone() }, key, *w, *h, levels);
+                for (i, (lw, _, px)) in lv.iter().enumerate() {
+                    unsafe { self.ctx.UpdateSubresource(tex, i as u32 + layer * levels, None, px.as_ptr() as *const _, lw * 4, 0) };
+                }
+            }
+        }
         let origin = frame.views.first().map_or([0.0; 3], |v| v.camera.pos);
         let rel = |p: [f64; 3]| [(p[0] - origin[0]) as f32, (p[1] - origin[1]) as f32, (p[2] - origin[2]) as f32];
         let xf = |basis: &[f32; 9], t: [f32; 3], extra: [f32; 4]| Xform {
@@ -1210,7 +1248,14 @@ impl NativeRenderer {
             misc: [
                 self.frame.clock,
                 self.frame.env_phase,
-                if view.mirror { V_MIRROR } else { 0 } | if self.frame.fades > 0 { V_FADES } else { 0 } | if self.frame.dyn_fades { V_DYN_FADES } else { 0 },
+                if view.mirror { V_MIRROR } else { 0 }
+                    | if self.frame.fades > 0 { V_FADES } else { 0 }
+                    | if self.frame.dyn_fades { V_DYN_FADES } else { 0 }
+                    | match filter {
+                        Filter::Nearest => 0,
+                        Filter::Bilinear => V_LINEAR,
+                        Filter::Game => V_GAME_FILTER,
+                    },
                 self.frame.fades,
             ],
             ..Default::default()
@@ -1874,7 +1919,8 @@ fn create_array(device: &ID3D11Device, w: u32, h: u32, layers: &[Vec<(u32, u32, 
         ArraySize: layers.len() as u32,
         Format: DXGI_FORMAT_R8G8B8A8_UNORM,
         SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-        Usage: D3D11_USAGE_IMMUTABLE,
+        // default, not immutable: FrameData::texture_updates write layers
+        Usage: D3D11_USAGE_DEFAULT,
         BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
         ..Default::default()
     };

@@ -23,6 +23,8 @@ cbuffer ViewCb : register(b0)
 #define V_FADES   2
 #define V_BACKING 4
 #define V_DYN_FADES 8
+#define V_LINEAR  16     // Filter::Bilinear (shade-table texels are filtered in the shader)
+#define V_GAME_FILTER 32 // Filter::Game: filtered where the material asks (F_BILINEAR)
 
 // Per draw: a decal's depth pull = material pull * draw.x + draw.y (renderer.rs DRAW_*:
 // (1, 0) normally; (0, 0) a decal over moving objects; (0, p) moving objects' overlays);
@@ -70,6 +72,7 @@ struct Mat
 #define F_STAND    128
 #define F_NOFOG    256
 #define F_LOOKUP   512   // Combine::Lookup: the texel is an index into the shade table layers asuint(env)
+#define F_BILINEAR 1024  // the game asks for bilinear filtering (Filter::Game)
 
 #define STATIC_BIT 0x80000000u
 
@@ -275,6 +278,17 @@ float fog_from_w(float w)
     return lerp(fog_table[a >> 2][a & 3], fog_table[b >> 2][b & 3], t);
 }
 
+// a shade-table texel: the index at p (clamped to the texture) through the table layer of its 64 at `row`;
+// alpha: the index texel's
+float4 shade_texel(int2 p, uint slice, uint row, uint4 tl, uint w, uint h)
+{
+    p = clamp(p, int2(0, 0), int2(w, h) - 1);
+    float4 ix = tex.Load(int4(p, slice, 0));
+    uint idx = (uint)round(ix.r * 255.0);
+    uint s = idx < 64 ? tl.x : idx < 128 ? tl.y : idx < 192 ? tl.z : tl.w;
+    return float4(tex.Load(int4(idx & 63, row, s, 0)).rgb, ix.a);
+}
+
 float4 ps_main(PsIn i) : SV_Target
 {
     if (i.fade < 255 && !fade_draws(i.fade, uint2(i.pos.xy)))
@@ -301,14 +315,31 @@ float4 ps_main(PsIn i) : SV_Target
         if (m.flags & F_LOOKUP)
         {
             // the index texel (no filtering), the row from the vertex colour (red / 4, truncated)
+            // filtered: the four nearest texels' colours (after the table), weighted by their alpha
             uint w, h, n, lv;
             tex.GetDimensions(0, w, h, n, lv);
-            int2 p = clamp(int2(floor(i.uv * float2(w, h))), int2(0, 0), int2(w, h) - 1);
-            uint idx = (uint)round(tex.Load(int4(p, i.slice, 0)).r * 255.0);
             uint row = min((uint)(i.color.r * (255.0 / 4.0)), h - 1);
             uint4 tl = asuint(m.env);
-            uint s = idx < 64 ? tl.x : idx < 128 ? tl.y : idx < 192 ? tl.z : tl.w;
-            c = float4(tex.Load(int4(idx & 63, row, s, 0)).rgb, c.a);
+            bool lin = (misc.z & V_LINEAR) != 0 || ((misc.z & V_GAME_FILTER) != 0 && (m.flags & F_BILINEAR) != 0);
+            float2 tc = i.uv * float2(w, h);
+            float4 st;
+            if (lin)
+            {
+                float2 b = tc - 0.5;
+                int2 p0 = int2(floor(b));
+                float2 f = b - float2(p0);
+                float4 t00 = shade_texel(p0, i.slice, row, tl, w, h);
+                float4 t10 = shade_texel(p0 + int2(1, 0), i.slice, row, tl, w, h);
+                float4 t01 = shade_texel(p0 + int2(0, 1), i.slice, row, tl, w, h);
+                float4 t11 = shade_texel(p0 + int2(1, 1), i.slice, row, tl, w, h);
+                float4 wt = float4((1.0 - f.x) * (1.0 - f.y) * t00.a, f.x * (1.0 - f.y) * t10.a, (1.0 - f.x) * f.y * t01.a, f.x * f.y * t11.a);
+                float a = wt.x + wt.y + wt.z + wt.w;
+                float3 rgb = a > 0.0 ? (t00.rgb * wt.x + t10.rgb * wt.y + t01.rgb * wt.z + t11.rgb * wt.w) / a : t00.rgb;
+                st = float4(rgb, a);
+            }
+            else
+                st = shade_texel(int2(floor(tc)), i.slice, row, tl, w, h);
+            c = float4(st.rgb, c.a * st.a);
         }
         else
             c = (m.flags & F_REPLACE) ? float4(t.rgb, t.a * c.a) : c * t;

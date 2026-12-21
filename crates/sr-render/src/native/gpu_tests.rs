@@ -122,11 +122,15 @@ impl Harness {
 
     /// Upload `scene` and draw every view of `frame` (as the backend does).
     fn native(&self, scene: &SceneData, frame: &FrameData, ext: f32) -> NativeRenderer {
+        self.native_filtered(scene, frame, ext, Filter::Nearest)
+    }
+
+    fn native_filtered(&self, scene: &SceneData, frame: &FrameData, ext: f32, filter: Filter) -> NativeRenderer {
         let mut n = NativeRenderer::new(&self.device, &self.ctx).unwrap();
         n.upload(scene).unwrap();
         n.begin_frame(frame).unwrap();
         for v in 0..frame.views.len() {
-            n.draw_view(frame, v, &self.target(ext), Filter::Nearest).unwrap();
+            n.draw_view(frame, v, &self.target(ext), filter).unwrap();
         }
         n.unbind();
         n
@@ -1351,4 +1355,86 @@ fn lookup_reads_the_shade_table_by_index_and_row() {
     // index 70: layer 1, column 6; index 200: layer 3, column 8
     assert_eq!(h.color_at(&c, 20, 24), [60, 24, 40, 255], "left half, index 70");
     assert_eq!(h.color_at(&c, 44, 24), [180, 32, 40, 255], "right half, index 200");
+}
+
+#[test]
+fn lookup_sprites_update_blend_and_have_holes() {
+    let h = Harness::new(64, 48);
+    let table = |k: u8| TextureData {
+        width: 64,
+        height: 64,
+        format: TexFormat::Rgba8,
+        pixels: (0..64u32 * 64).flat_map(|i| [k * 60, (i % 64) as u8 * 4, (i / 64) as u8 * 4, 255]).collect(),
+        mipmaps: Mipmaps::None,
+        key: None,
+    };
+    // an index-and-alpha texture, empty at upload (index 0, alpha 0: a hole everywhere)
+    let atlas = TextureData { width: 64, height: 64, format: TexFormat::AlphaIntensity88, pixels: vec![0; 2 * 64 * 64], mipmaps: Mipmaps::None, key: None };
+    let scene = SceneData {
+        textures: vec![table(0), table(1), table(2), table(3), atlas],
+        materials: vec![
+            Material { combine: Combine::Lookup { table: 0 }, ..Material::chroma_key(4, 0) },
+            Material { combine: Combine::Lookup { table: 0 }, transparency: Transparency::Blended(Blend::ALPHA), ..Material::opaque(4) },
+        ],
+        ..Default::default()
+    };
+    let mut v = view();
+    v.clear = Some([0, 0, 200, 255]);
+    let draw = |mat: u32, alpha: u8, updates: Vec<(u32, Vec<u8>)>| {
+        let mut quad = square(mat, 0.0, 0.0, 0.0, 4000.0, [42, 0, 0, alpha]);
+        quad.ranges[0].material = mat;
+        let frame = FrameData { views: vec![v.clone()], meshes: vec![FrameMesh { origin: [0.0, 0.0, 1000.0], mesh: quad }], texture_updates: updates, ..Default::default() };
+        h.clear([0.0; 4]);
+        h.native(&scene, &frame, 0.0);
+        h.colors()
+    };
+    // before any update: all holes (the clear colour shows)
+    let c = draw(0, 255, vec![]);
+    assert_eq!(h.color_at(&c, 20, 24), [0, 0, 200, 255], "keyed, nothing yet");
+    // the left half index 70 (opaque), the right half a hole
+    let px: Vec<u8> = (0..64 * 64).flat_map(|i| if i % 64 < 32 { [70, 255] } else { [0, 0] }).collect();
+    let c = draw(0, 255, vec![(4, px)]);
+    assert_eq!(h.color_at(&c, 20, 24), [60, 24, 40, 255], "keyed, index 70 after the update");
+    assert_eq!(h.color_at(&c, 44, 24), [0, 0, 200, 255], "keyed, the hole");
+    // blended at alpha 128: half the table colour over the clear colour; the hole leaves it as it is (`Harness::native`
+    // uploads the scene again: the update again)
+    let px: Vec<u8> = (0..64 * 64).flat_map(|i| if i % 64 < 32 { [70, 255] } else { [0, 0] }).collect();
+    let c = draw(1, 128, vec![(4, px)]);
+    let l = h.color_at(&c, 20, 24);
+    assert!(l[0].abs_diff(30) <= 2 && l[1].abs_diff(12) <= 2 && l[2].abs_diff(120) <= 2, "blended, index 70: {l:?}");
+    assert_eq!(h.color_at(&c, 44, 24)[..3], [0, 0, 200], "blended, the hole");
+}
+
+#[test]
+fn lookup_filters_after_the_table() {
+    let h = Harness::new(64, 48);
+    // a 2 x 1 tile: index 70 then 200; through the table (red = layer x 60, green = column x 4)
+    let tile = TextureData { width: 2, height: 1, format: TexFormat::Intensity8, pixels: vec![70, 200], mipmaps: Mipmaps::None, key: None };
+    let table = |k: u8| TextureData {
+        width: 2,
+        height: 1,
+        format: TexFormat::Rgba8,
+        pixels: (0..2u32).flat_map(|i| [k * 60, i as u8 * 4, 0, 255]).collect(),
+        mipmaps: Mipmaps::None,
+        key: None,
+    };
+    let scene = SceneData {
+        textures: vec![table(0), table(1), table(2), table(3), tile],
+        materials: vec![Material { combine: Combine::Lookup { table: 0 }, wrap: [Wrap::Clamp; 2], ..Material::opaque(4) }],
+        ..Default::default()
+    };
+    // row 0; the tables only have columns 0 and 1: index 70 -> layer 1 column 6 is out of range: use 64 and 193
+    let scene = SceneData { textures: { let mut t = scene.textures; t[4].pixels = vec![64, 193]; t }, ..scene };
+    let quad = square(0, 0.0, 0.0, 0.0, 4000.0, [0, 0, 0, 255]);
+    let frame = FrameData { views: vec![view()], meshes: vec![FrameMesh { origin: [0.0, 0.0, 1000.0], mesh: quad }], ..Default::default() };
+    h.clear([0.0; 4]);
+    h.native(&scene, &frame, 0.0);
+    let c = h.colors();
+    let (l, r) = (h.color_at(&c, 20, 24), h.color_at(&c, 44, 24));
+    assert_eq!((l, r), ([60, 0, 0, 255], [180, 4, 0, 255]), "nearest: the two texels as they are");
+    h.clear([0.0; 4]);
+    h.native_filtered(&scene, &frame, 0.0, Filter::Bilinear);
+    let c = h.colors();
+    let mid = h.color_at(&c, 32, 24);
+    assert!(mid[0] > 90 && mid[0] < 150, "bilinear: between the two table colours in the middle: {mid:?}");
 }
