@@ -34,7 +34,7 @@ use crate::cpu::HookFrame;
 use crate::hooks::HookResult;
 use crate::mem;
 use crate::miles;
-use crate::native::scene::{Blend, Camera, Combine, Fog, FrameData, FrameMesh, Material, Mesh, MeshRange, Mipmaps, Projection, SceneData, Sky, TexFormat, TextureData, Transparency, Vertex, View, Wrap};
+use crate::native::scene::{Blend, Camera, Combine, Fog, FrameData, FrameMesh, Cull, Material, Mesh, MeshRange, Mipmaps, Projection, SceneData, Sky, TexFormat, TextureData, Transparency, Vertex, View, Wrap};
 
 // link addresses
 const LEVEL: u32 = 0xb92f8;
@@ -91,6 +91,11 @@ const MESH_DONE: u32 = 0x31f92;
 const MODEL_VERTS: u32 = 0x138da0;
 /// The model's position in the view (`20ad0` adds it after the matrix).
 const MODEL_POS: u32 = 0x10ec90;
+/// The objects of a cell drawn (`47820`): before its model's `31fa0`, ebx = the object's record (the level's
+/// object table, `[b92f8] + 27b2ch + 55h x index`): which object a model is (60 fps). The menus' models (`40340`):
+/// none.
+const OBJ_MODEL_AT: u32 = 0x47a79;
+const MENU_MODEL_AT: u32 = 0x4035b;
 const MODEL_TEX: &str = "OBJECTS\\DATA\\TEX0-0.DAT";
 const MODEL_TAB: &str = "OBJECTS\\DATA\\TEX0-0.TAB";
 
@@ -153,6 +158,8 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
     m.install_observer("hio native: sky (the key under the native view)", SKY_AT, sky)?;
     if !skip() {
         m.install_observer("hio native: a model's faces (native, skipped under the native view)", MESH_FACES, model)?;
+        m.install_observer("hio native: an object's model (which object)", OBJ_MODEL_AT, obj_model)?;
+        m.install_observer("hio native: a menu's model (no object)", MENU_MODEL_AT, menu_model)?;
         m.install_observer("hio native: a sprite record (its depth)", SPRITE_REC, sprite_rec)?;
         m.install_observer("hio native: a shadow record (its depth)", SHADOW_REC, shadow_rec)?;
         m.install_observer("hio native: a sprite (native, skipped under the native view)", BLIT, blit)?;
@@ -502,8 +509,10 @@ fn model_texture(m: &Machine, scene: &mut SceneData, pal: &[u32; 256]) -> Option
     scene.textures.push(TextureData { width: 256, height: rows, format: TexFormat::Intensity8, pixels: tex, mipmaps: Mipmaps::None, key: None });
     let t = scene.textures.len() as u32 - 1;
     let opaque = scene.materials.len() as u32;
-    scene.materials.push(Material { wrap: [Wrap::Clamp; 2], combine: Combine::Lookup { table }, ..Material::opaque(t) });
-    scene.materials.push(Material { wrap: [Wrap::Clamp; 2], combine: Combine::Lookup { table }, ..Material::chroma_key(t, 0) });
+    // faces turning clockwise on the screen face the camera (`Models::add`)
+    let cull = Cull::CounterClockwise;
+    scene.materials.push(Material { wrap: [Wrap::Clamp; 2], combine: Combine::Lookup { table }, cull, ..Material::opaque(t) });
+    scene.materials.push(Material { wrap: [Wrap::Clamp; 2], combine: Combine::Lookup { table }, cull, ..Material::chroma_key(t, 0) });
     Some(ModelTex { opaque, keyed: opaque + 1, regions: regions.collect(), rows })
 }
 
@@ -520,9 +529,30 @@ struct Models {
     /// The view's centre and focal length (sprites are placed by their screen corners).
     centre: [f64; 2],
     focal: f64,
-    /// Sprites: depth, corners, blended.
-    sprites: Vec<(f64, [Vertex; 4], bool)>,
+    /// Sprites: depth, corners, blended, a shadow.
+    sprites: Vec<(f64, [Vertex; 4], bool, bool)>,
     sprite_mats: (u32, u32),
+    /// The models drawn (60 fps: each one's vertices placed again between two steps).
+    objs: Vec<Obj>,
+}
+
+/// A model drawn in a frame: its mesh (the game's), its vertices in the frame's models mesh, its place in the scene
+/// (absolute) and its turn (the scene's axes).
+#[derive(Clone, Debug)]
+struct Obj {
+    key: u32,
+    /// The game's object (its record) when known.
+    who: Option<u32>,
+    verts: std::ops::Range<u32>,
+    pos: [f64; 3],
+    rot: [f64; 9],
+}
+
+/// A frame's models mesh as built (`Models::mesh`): the mesh, its models, its shadows (vertices, the scene point).
+struct ModelsFrame {
+    mesh: FrameMesh,
+    objs: Vec<Obj>,
+    shadows: Vec<(std::ops::Range<u32>, [f64; 3])>,
 }
 
 impl Models {
@@ -539,6 +569,7 @@ impl Models {
             focal: (fs.focal as f64).max(1.0),
             sprites: Vec::new(),
             sprite_mats: (0, 0),
+            objs: Vec::new(),
         }
     }
 
@@ -634,15 +665,15 @@ impl Models {
             Vertex { pos: self.scene(e), normal: [0.0; 3], uv: uvs[k], color: [r, r, r, a] }
         });
         self.sprite_mats = (st.plain, st.blend);
-        self.sprites.push((zp, vs, blend));
+        self.sprites.push((zp, vs, blend, shadow));
         true
     }
 
-    /// A mesh about to be drawn (`MESH_FACES`): its faces the game would draw (facing the camera; types 0 and 4
-    /// flat, 2, 3, 5, 6 textured, 3 and 6 with index 0 see-through, 1 none) with the game's colours: textured at
+    /// A mesh about to be drawn (`MESH_FACES`): its faces (all: the renderer drops those facing away, as the game
+    /// does, so that an in-between frame's camera sees the right ones; types 0 and 4 flat, 2, 3, 5, 6 textured, 3 and 6 with index 0 see-through, 1 none) with the game's colours: textured at
     /// shade 32 (the texel as it is), type 0 its index, type 4 its index at shade 64 - the mean of its corners'
     /// (the mesh's byte per vertex, plus the light when lit, / 4), as `22d9f`.
-    fn add(&mut self, m: &Machine, tex: &ModelTex, f: &HookFrame) {
+    fn add(&mut self, m: &Machine, tex: &ModelTex, f: &HookFrame, who: Option<u32>) {
         let l = |a: u32| m.img.link(a);
         let (mesh, light, draw) = (f.stack(0), f.stack(4), f.stack(11));
         if !mem::readable(mesh, 0x16) || !mem::readable(draw, 0x10) {
@@ -656,6 +687,14 @@ impl Models {
         }
         let mx: [f64; 9] = std::array::from_fn(|k| rd(matp + 4 * k as u32) as i32 as f64);
         let pos: [f64; 3] = std::array::from_fn(|k| rd(l(MODEL_POS) + 4 * k as u32) as i32 as f64);
+        // its place and turn in the scene: the view's back to the scene (the camera's transpose) after its own
+        let c = &self.cam;
+        let rot: [f64; 9] = std::array::from_fn(|jk| {
+            let (j, k) = (jk / 3, jk % 3);
+            (0..3).map(|i| c[3 * i + j] * mx[3 * i + k]).sum::<f64>() / (16384.0 * 16384.0)
+        });
+        let at = self.scene(pos);
+        let first = self.verts.len() as u32;
         let view: Vec<[f64; 3]> = (0..nv)
             .map(|i| {
                 let b = l(MODEL_VERTS) + 0x1c * i;
@@ -678,9 +717,9 @@ impl Models {
                 continue;
             }
             let q = v.map(|i| view[i as usize]);
-            // facing the camera as `20f00` has it on the screen (y up in the view): det(q0, q1, q2) < 0
-            let det = q[0][0] * (q[1][1] * q[2][2] - q[1][2] * q[2][1]) - q[0][1] * (q[1][0] * q[2][2] - q[1][2] * q[2][0]) + q[0][2] * (q[1][0] * q[2][1] - q[1][1] * q[2][0]);
-            if det >= 0.0 || q.iter().all(|e| e[2] < 1.0) {
+            // (facing the camera as `20f00` has it on the screen, y up in the view: det(q0, q1, q2) < 0, clockwise
+            // on the screen; the materials cull the rest)
+            if q.iter().all(|e| e[2] < 1.0) {
                 continue;
             }
             let k = rd8(face + 5);
@@ -703,14 +742,24 @@ impl Models {
             list.extend([base, base + 1, base + 2]);
             self.faces += 1;
         }
+        let end = self.verts.len() as u32;
+        if end > first {
+            let pos = [0, 1, 2].map(|k| self.origin[k] + at[k] as f64);
+            self.objs.push(Obj { key: mesh, who, verts: first..end, pos, rot });
+        }
     }
 
-    fn mesh(mut self) -> FrameMesh {
+    fn mesh(mut self) -> ModelsFrame {
         // sprites: plain ones, then the blended far to near (as the game draws them)
         self.sprites.sort_by(|a, b| a.2.cmp(&b.2).then(b.0.total_cmp(&a.0)));
         let (mut plain, mut blended) = (Vec::new(), Vec::new());
-        for (_, q, blend) in &self.sprites {
+        let mut shadows = Vec::new();
+        for (_, q, blend, shadow) in &self.sprites {
             let base = self.verts.len() as u32;
+            if *shadow {
+                let c = [0, 1, 2].map(|k| self.origin[k] + q.iter().map(|v| v.pos[k] as f64).sum::<f64>() / 4.0);
+                shadows.push((base..base + 4, c));
+            }
             self.verts.extend_from_slice(q);
             let list = if *blend { &mut blended } else { &mut plain };
             list.extend([base, base + 1, base + 2, base + 2, base + 3, base]);
@@ -723,7 +772,7 @@ impl Models {
                 mesh.ranges.push(MeshRange { material: mat, indices: s0..mesh.indices.len() as u32 });
             }
         }
-        FrameMesh { origin: self.origin, mesh }
+        ModelsFrame { mesh: FrameMesh { origin: self.origin, mesh }, objs: self.objs, shadows }
     }
 }
 
@@ -782,11 +831,34 @@ struct Atlas {
     row_h: u32,
     /// Index, alpha.
     pixels: Vec<u8>,
-    dirty: bool,
+    /// Changed since the last frame: all of it (`whole`), else these rectangles.
+    dirty: Vec<[u32; 4]>,
+    whole: bool,
     resets: u32,
 }
 
 impl Atlas {
+    /// The changes since the last frame, as texture updates of `tex` (the rectangles written; all of it after a
+    /// reset or when there are many).
+    fn take_updates(&mut self, tex: u32) -> Vec<crate::native::scene::TextureUpdate> {
+        use crate::native::scene::TextureUpdate;
+        let rects = std::mem::take(&mut self.dirty);
+        if std::mem::take(&mut self.whole) || rects.len() > 32 {
+            return vec![TextureUpdate { texture: tex, rect: None, pixels: self.pixels.clone() }];
+        }
+        rects
+            .into_iter()
+            .map(|[x, y, w, h]| {
+                let mut px = Vec::with_capacity((2 * w * h) as usize);
+                for j in y..y + h {
+                    let o = (2 * (j * ATLAS_W + x)) as usize;
+                    px.extend_from_slice(&self.pixels[o..o + 2 * w as usize]);
+                }
+                TextureUpdate { texture: tex, rect: Some([x, y, w, h]), pixels: px }
+            })
+            .collect()
+    }
+
     fn place(&mut self, key: u64, w: u32, h: u32, px: &[u8]) -> Option<[u32; 4]> {
         if let Some(r) = self.map.get(&key) {
             return Some(*r);
@@ -805,6 +877,7 @@ impl Atlas {
             self.pixels.fill(0);
             (self.x, self.y, self.row_h) = (0, 0, 0);
             self.resets += 1;
+            self.whole = true;
         }
         let (x, y) = (self.x, self.y);
         for j in 0..h {
@@ -817,7 +890,7 @@ impl Atlas {
         }
         self.x += w + 1;
         self.row_h = self.row_h.max(h + 1);
-        self.dirty = true;
+        self.dirty.push([x, y, w, h]);
         let r = [x, y, w, h];
         self.map.insert(key, r);
         Some(r)
@@ -857,12 +930,23 @@ fn blit(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
 }
 
 /// A model's faces: kept for the native view (and not drawn by the game under it).
+fn obj_model(_: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
+    with_native(|n| n.cur_obj = Some(f.ebx));
+    HookResult::Resume(tramp)
+}
+
+fn menu_model(_: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
+    with_native(|n| n.cur_obj = None);
+    HookResult::Resume(tramp)
+}
+
 fn model(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
     let mm: &Machine = m;
     let skip = with_native(|n| {
+        let who = n.cur_obj;
         let (Some(md), Some((_, b))) = (n.models.as_mut(), n.built.as_ref()) else { return false };
         let Some(tex) = b.models.as_ref() else { return false };
-        md.add(mm, tex, f);
+        md.add(mm, tex, f, who);
         n.drawing
     });
     if skip { HookResult::Resume(m.img.link(MESH_DONE)) } else { HookResult::Resume(tramp) }
@@ -885,6 +969,20 @@ struct FrameState {
     shade_fade: [i64; 4],
     /// The sky: texel at the view's top left, its change per pixel along x, along y; None: no sky (fog colour).
     sky: Option<[f32; 6]>,
+    /// An in-between frame's camera (position as `pos`, matrix as `matrix`), in place of theirs for the view.
+    cam_f: Option<([f64; 3], [f64; 9])>,
+}
+
+/// A game step as shown: its time (the pacing's), its view, its meshes (the world; the models last), its models
+/// and shadows (in the models mesh).
+#[derive(Clone)]
+struct Step {
+    at: std::time::Instant,
+    fs: FrameState,
+    meshes: Vec<FrameMesh>,
+    models: Option<usize>,
+    objs: Vec<Obj>,
+    shadows: Vec<(std::ops::Range<u32>, [f64; 3])>,
 }
 
 #[derive(Default)]
@@ -894,13 +992,18 @@ struct Native {
     failed: bool,
     pal_hash: u64,
     pal_same: u32,
-    /// The frame drawn since the last shown picture (its world, then its models), and the last one.
+    /// The frame drawn since the last shown picture (its world; its models in `models`), and the last few shown
+    /// (the newest last).
     pending: Option<(FrameState, Vec<FrameMesh>)>,
-    last: Option<(FrameState, Vec<FrameMesh>)>,
+    history: std::collections::VecDeque<Step>,
+    /// 60 fps: how far the frames on screen are behind the game's steps.
+    lag: Lag,
     /// The models of the frame being drawn.
     models: Option<Models>,
     /// The sprite record whose sprite is drawn next: (`46220`'s return address, the record).
     sprite_rec: Option<(u32, u32)>,
+    /// The object whose model is drawn next (`OBJ_MODEL_AT`).
+    cur_obj: Option<u32>,
     atlas: Atlas,
     /// Sprites (plain, blended) of the last frame taken; pictures written (`SR_HIO_CPU` with frame 0).
     frame_sprites: (usize, usize),
@@ -922,17 +1025,23 @@ struct Native {
 static NATIVE: Mutex<Option<Native>> = Mutex::new(None);
 
 impl Native {
-    /// The frame drawn since the last shown picture, its models added.
-    fn take_pending(&mut self) -> Option<(FrameState, Vec<FrameMesh>)> {
-        let mut p = self.pending.take()?;
+    /// The frame drawn since the last shown picture, its models added, as a step at the pacing's time.
+    fn take_pending(&mut self) -> Option<Step> {
+        let (fs, mut meshes) = self.pending.take()?;
+        let at = STEP_AT.lock().unwrap().take().unwrap_or_else(std::time::Instant::now);
+        let mut step = Step { at, fs, meshes: Vec::new(), models: None, objs: Vec::new(), shadows: Vec::new() };
         if let Some(md) = self.models.take() {
             self.frame_sprites = (md.sprites.iter().filter(|s| !s.2).count(), md.sprites.iter().filter(|s| s.2).count());
-            let mesh = md.mesh();
-            if !mesh.mesh.vertices.is_empty() {
-                p.1.push(mesh);
+            let mf = md.mesh();
+            if !mf.mesh.mesh.vertices.is_empty() {
+                step.models = Some(meshes.len());
+                meshes.push(mf.mesh);
+                step.objs = mf.objs;
+                step.shadows = mf.shadows;
             }
         }
-        Some(p)
+        step.meshes = meshes;
+        Some(step)
     }
 }
 
@@ -994,6 +1103,7 @@ fn frame_state(m: &Machine, pitch: u32) -> FrameState {
         fade: fade as f32,
         shade_fade: [fade as i64, far as i64, rd(l(FADE_TO)) as i32 as i64, rd(l(FADE_DIV)) as i32 as i64],
         sky,
+        cam_f: None,
     }
 }
 
@@ -1018,6 +1128,7 @@ fn sky(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
             with_native(|n| {
                 n.built = key.map(|k| (k, b));
                 n.atlas = Atlas::default();
+                n.history.clear();
             });
         }
     }
@@ -1065,12 +1176,370 @@ fn rgb(pal: &[[u8; 3]; 256], i: u8) -> u32 {
     (e(d[0]) << 16) | (e(d[1]) << 8) | e(d[2])
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// 60 fps: frames between the game's steps
+
+static STEP_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// The time of the step whose picture is about to be shown (the pacing's: its due time).
+pub fn set_step_at(at: std::time::Instant) {
+    *STEP_AT.lock().unwrap() = Some(at);
+}
+
+/// The picture about to be shown has a new native world (a race under the native view): the 60 fps frames apply.
+pub fn smooth_active() -> bool {
+    NATIVE.lock().unwrap().as_ref().is_some_and(|n| n.drawing && n.pending.is_some() && n.uploaded.is_some() && n.key.is_some())
+}
+
+/// The frame shown at `at`: the game's world at `at` less the steady lag, between the two steps either side of
+/// that time (by the steps' times). None: no step before it, or a gap (a pause, the menus), or a camera cut.
+fn in_between(history: &std::collections::VecDeque<Step>, at: std::time::Instant, lag: &mut Lag) -> Option<(FrameState, Vec<FrameMesh>, f64, std::time::Instant)> {
+    let newest = history.back()?.at;
+    let seen = at.saturating_duration_since(newest).as_secs_f64().min(0.1);
+    let w = at.checked_sub(std::time::Duration::from_secs_f64(lag.update(seen, at)))?;
+    let mut i = history.len() - 1;
+    while i > 1 && history[i - 1].at > w {
+        i -= 1;
+    }
+    let (a, b) = (history.get(i.checked_sub(1)?)?, &history[i]);
+    let gap = b.at.checked_duration_since(a.at)?.as_secs_f64();
+    if !(0.001..=0.1).contains(&gap) {
+        return None;
+    }
+    let t = (w.saturating_duration_since(a.at).as_secs_f64() / gap).clamp(0.0, 1.0);
+    let (fs, meshes) = blend(a, b, t)?;
+    Some((fs, meshes, t, w))
+}
+
+/// How far the frames on screen trail the game's steps (seconds): steady, the most they have had to (a frame's
+/// time past the newest step's). Forgotten slowly (0.6 ms a second) while within 2 ms of the most seen in the last
+/// second or two (the steps and the refreshes beat: a lag forgotten faster comes back each beat as a jump back);
+/// faster (18 ms a second) after a hitch.
+#[derive(Default)]
+struct Lag {
+    lag: f64,
+    /// The most seen in this window and the last (windows of a second).
+    peak: f64,
+    last_peak: f64,
+    window: Option<std::time::Instant>,
+}
+
+impl Lag {
+    fn update(&mut self, seen: f64, at: std::time::Instant) -> f64 {
+        let start = *self.window.get_or_insert(at);
+        if at.saturating_duration_since(start).as_secs_f64() >= 1.0 {
+            (self.last_peak, self.peak, self.window) = (self.peak, 0.0, Some(at));
+        }
+        self.peak = self.peak.max(seen);
+        let recent = self.peak.max(self.last_peak);
+        let forget = if self.lag > recent + 0.002 { 0.0003 } else { 0.00001 };
+        self.lag = seen.max(self.lag - forget);
+        self.lag
+    }
+}
+
+/// Step b's frame moved back toward step a by 1 - t: the camera (position; matrix as a rotation, the short way),
+/// the sky's map, each model found in both (the same mesh, the nearest; position and turn) and each shadow found in
+/// both (the nearest, each once: where it lies on the ground). None: a camera cut (moved more than four cells or turned more than 60 degrees).
+fn blend(a: &Step, b: &Step, t: f64) -> Option<(FrameState, Vec<FrameMesh>)> {
+    let (pa, pb) = (a.fs.pos.map(|v| v as f64), b.fs.pos.map(|v| v as f64));
+    if (0..3).map(|k| (pb[k] - pa[k]).powi(2)).sum::<f64>().sqrt() > 1024.0 {
+        return None;
+    }
+    let (ma, mb) = (a.fs.matrix.map(|v| v as f64 / 16384.0), b.fs.matrix.map(|v| v as f64 / 16384.0));
+    // the angle between the two: from the trace of ma^T mb
+    let tr: f64 = (0..3).map(|j| (0..3).map(|i| ma[3 * i + j] * mb[3 * i + j]).sum::<f64>()).sum();
+    if tr < 2.0 {
+        return None;
+    }
+    let mut fs = b.fs;
+    let pos = [0, 1, 2].map(|k| pa[k] + (pb[k] - pa[k]) * t);
+    fs.cam_f = Some((pos, lerp_rot(&ma, &mb, t).map(|v| v * 16384.0)));
+    if let (Some(sa), Some(sb)) = (a.fs.sky, b.fs.sky) {
+        let mut sk = sb;
+        for k in 0..6 {
+            let mut d = sb[k] - sa[k];
+            // (the sky's picture repeats every 256 texels across)
+            if k == 0 {
+                d -= 256.0 * (d / 256.0).round();
+            }
+            sk[k] = sb[k] - d * (1.0 - t) as f32;
+        }
+        fs.sky = Some(sk);
+    }
+    let mut meshes = b.meshes.clone();
+    if let Some(mi) = b.models {
+        let fm = &mut meshes[mi];
+        let origin = fm.origin;
+        // each model from b back to its place at t
+        for o in &b.objs {
+            // the same object's same mesh; models of no known object: the nearest of the same mesh
+            let near = a.objs.iter().filter(|p| p.key == o.key && p.who == o.who).map(|p| (p, (0..3).map(|k| (p.pos[k] - o.pos[k]).powi(2)).sum::<f64>())).min_by(|x, y| x.1.total_cmp(&y.1));
+            let Some((p, _)) = near.filter(|n| n.1 < (3.0 * CELL).powi(2)) else { continue };
+            let at = [0, 1, 2].map(|k| p.pos[k] + (o.pos[k] - p.pos[k]) * t);
+            let rt = lerp_rot(&p.rot, &o.rot, t);
+            // v' = at + rt rb^T (v - pb)
+            let d: [f64; 9] = std::array::from_fn(|jk| {
+                let (j, k) = (jk / 3, jk % 3);
+                (0..3).map(|i| rt[3 * j + i] * o.rot[3 * k + i]).sum::<f64>()
+            });
+            for v in &mut fm.mesh.vertices[o.verts.start as usize..o.verts.end as usize] {
+                let r = [0, 1, 2].map(|k| origin[k] + v.pos[k] as f64 - o.pos[k]);
+                for j in 0..3 {
+                    v.pos[j] = (at[j] + d[3 * j] * r[0] + d[3 * j + 1] * r[1] + d[3 * j + 2] * r[2] - origin[j]) as f32;
+                }
+            }
+        }
+        // each shadow between its two places on the ground: paired with a's nearest first (within a cell and a
+        // half, each once)
+        let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+        for (i, (_, c)) in b.shadows.iter().enumerate() {
+            for (j, (_, p)) in a.shadows.iter().enumerate() {
+                let d2 = (0..3).map(|k| (p[k] - c[k]).powi(2)).sum::<f64>();
+                if d2 < (1.5 * CELL).powi(2) {
+                    pairs.push((d2, i, j));
+                }
+            }
+        }
+        pairs.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let (mut b_done, mut a_done) = (vec![false; b.shadows.len()], vec![false; a.shadows.len()]);
+        for (_, i, j) in pairs {
+            if b_done[i] || a_done[j] {
+                continue;
+            }
+            (b_done[i], a_done[j]) = (true, true);
+            let ((verts, c), (_, p)) = (&b.shadows[i], &a.shadows[j]);
+            let m = [0, 1, 2].map(|k| ((p[k] - c[k]) * (1.0 - t)) as f32);
+            for v in &mut fm.mesh.vertices[verts.start as usize..verts.end as usize] {
+                for k in 0..3 {
+                    v.pos[k] += m[k];
+                }
+            }
+        }
+    }
+    Some((fs, meshes))
+}
+
+/// Between two rotations (row-major): as quaternions, the short way; element by element when either is not a
+/// rotation (a mirrored one is mirrored back first).
+fn lerp_rot(a: &[f64; 9], b: &[f64; 9], t: f64) -> [f64; 9] {
+    let det = |m: &[f64; 9]| m[0] * (m[4] * m[8] - m[5] * m[7]) - m[1] * (m[3] * m[8] - m[5] * m[6]) + m[2] * (m[3] * m[7] - m[4] * m[6]);
+    let flip = |m: &[f64; 9]| -> [f64; 9] { std::array::from_fn(|k| if k / 3 == 1 { -m[k] } else { m[k] }) };
+    if det(a) < 0.0 && det(b) < 0.0 {
+        return flip(&lerp_rot(&flip(a), &flip(b), t));
+    }
+    match (quat_of(a), quat_of(b)) {
+        (Some(p), Some(mut q)) => {
+            if p.iter().zip(&q).map(|(x, y)| x * y).sum::<f64>() < 0.0 {
+                q = q.map(|v| -v);
+            }
+            let r: [f64; 4] = std::array::from_fn(|k| p[k] + (q[k] - p[k]) * t);
+            let len = r.iter().map(|v| v * v).sum::<f64>().sqrt();
+            mat_of(r.map(|v| v / len))
+        }
+        _ => std::array::from_fn(|k| a[k] + (b[k] - a[k]) * t),
+    }
+}
+
+/// The unit quaternion (w, x, y, z) of a row-major rotation, None if `m` is not one.
+fn quat_of(r: &[f64; 9]) -> Option<[f64; 4]> {
+    for i in 0..3 {
+        for j in 0..3 {
+            let d = (0..3).map(|k| r[i * 3 + k] * r[j * 3 + k]).sum::<f64>();
+            if (d - if i == j { 1.0 } else { 0.0 }).abs() > 0.02 {
+                return None;
+            }
+        }
+    }
+    let det = r[0] * (r[4] * r[8] - r[5] * r[7]) - r[1] * (r[3] * r[8] - r[5] * r[6]) + r[2] * (r[3] * r[7] - r[4] * r[6]);
+    if det < 0.0 {
+        return None;
+    }
+    let tr = r[0] + r[4] + r[8];
+    let q = if tr > 0.0 {
+        let s = (tr + 1.0).sqrt() * 2.0;
+        [s / 4.0, (r[7] - r[5]) / s, (r[2] - r[6]) / s, (r[3] - r[1]) / s]
+    } else if r[0] > r[4] && r[0] > r[8] {
+        let s = (1.0 + r[0] - r[4] - r[8]).sqrt() * 2.0;
+        [(r[7] - r[5]) / s, s / 4.0, (r[1] + r[3]) / s, (r[2] + r[6]) / s]
+    } else if r[4] > r[8] {
+        let s = (1.0 + r[4] - r[0] - r[8]).sqrt() * 2.0;
+        [(r[2] - r[6]) / s, (r[1] + r[3]) / s, s / 4.0, (r[5] + r[7]) / s]
+    } else {
+        let s = (1.0 + r[8] - r[0] - r[4]).sqrt() * 2.0;
+        [(r[3] - r[1]) / s, (r[2] + r[6]) / s, (r[5] + r[7]) / s, s / 4.0]
+    };
+    Some(q)
+}
+
+/// The row-major rotation of a unit quaternion (w, x, y, z).
+fn mat_of(q: [f64; 4]) -> [f64; 9] {
+    let [w, x, y, z] = q;
+    [
+        1.0 - 2.0 * (y * y + z * z),
+        2.0 * (x * y - w * z),
+        2.0 * (x * z + w * y),
+        2.0 * (x * y + w * z),
+        1.0 - 2.0 * (x * x + z * z),
+        2.0 * (y * z - w * x),
+        2.0 * (x * z - w * y),
+        2.0 * (y * z + w * x),
+        1.0 - 2.0 * (x * x + y * y),
+    ]
+}
+
+/// `SR_HIO_SMOOTH_LOG` (the launch script's `SMOOTHLOG`): how smooth the 60 fps frames are, every 5 seconds of
+/// racing: the gaps between frames (as the display takes them), the world's move per frame against them (judder:
+/// more than 4 ms off), frames not blended, the steps (late: the game's picture after its due time) and the work.
+#[derive(Default)]
+struct Smooth {
+    since: Option<std::time::Instant>,
+    last: Option<(std::time::Instant, Option<std::time::Instant>)>,
+    frames: u32,
+    gaps: [u32; 5],
+    gap_max: f64,
+    judder: u32,
+    judder_max: f64,
+    not_blended: u32,
+    fifths: [u32; 5],
+    draw_sum: f64,
+    draw_max: f64,
+    lag: (f64, f64),
+    steps: u32,
+    late: u32,
+    late_max: f64,
+    work_sum: f64,
+    work_max: f64,
+    over_max: f64,
+}
+
+static SMOOTH: Mutex<Option<Smooth>> = Mutex::new(None);
+
+fn smooth_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("SR_HIO_SMOOTH_LOG").is_some())
+}
+
+/// A 60 fps frame drawn: when its drawing started (after the wait for the display), when it is to be shown, its
+/// blend (t, the world's time) or none, the lag.
+fn smooth_frame(start: std::time::Instant, show: std::time::Instant, b: Option<(f64, std::time::Instant)>, lag: f64) {
+    if !smooth_on() {
+        return;
+    }
+    let mut g = SMOOTH.lock().unwrap();
+    let s = g.get_or_insert_with(Smooth::default);
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+    if let Some((l, lw)) = s.last {
+        let gap = ms(show.saturating_duration_since(l));
+        if gap < 200.0 {
+            s.gaps[match gap { g if g < 12.0 => 0, g if g < 20.0 => 1, g if g < 30.0 => 2, g if g < 40.0 => 3, _ => 4 }] += 1;
+            s.gap_max = s.gap_max.max(gap);
+            if let (Some(lw), Some((_, w))) = (lw, b) {
+                let moved = if w >= lw { ms(w - lw) } else { -ms(lw - w) };
+                let off = (moved - gap).abs();
+                if off > 4.0 {
+                    s.judder += 1;
+                }
+                s.judder_max = s.judder_max.max(off);
+            }
+        }
+    }
+    s.last = Some((show, b.map(|x| x.1)));
+    s.since.get_or_insert(start);
+    s.frames += 1;
+    match b {
+        Some((t, _)) => s.fifths[((t * 5.0) as usize).min(4)] += 1,
+        None => s.not_blended += 1,
+    }
+    let draw = ms(start.elapsed());
+    s.draw_sum += draw;
+    s.draw_max = s.draw_max.max(draw);
+    let lag = lag * 1000.0;
+    s.lag = if s.frames == 1 { (lag, lag) } else { (s.lag.0.min(lag), s.lag.1.max(lag)) };
+    let span = s.since.map_or(0.0, |t| t.elapsed().as_secs_f64());
+    if span >= 5.0 {
+        let tm = crate::vga::take_timing();
+        crate::info!(
+            "hio smooth: display waits: {} waited, {} not; wait end vs the grid avg {:.2} min {:.2} max {:.2} ms; {} resyncs, {} refreshes missed; refresh {:.2} ms",
+            tm.blocked,
+            tm.immediate,
+            tm.phase.0 / tm.blocked.max(1) as f64,
+            if tm.blocked > 0 { tm.phase.1 } else { 0.0 },
+            if tm.blocked > 0 { tm.phase.2 } else { 0.0 },
+            tm.resync,
+            tm.missed,
+            tm.slot,
+        );
+        crate::info!(
+            "hio smooth: {span:.1} s: {} frames ({:.1}/s), {} steps ({:.1}/s); frame gaps (shown) ms <12 / 12-20 / 20-30 / 30-40 / 40+: {:?}, max {:.1}; judder (world move > 4 ms off the gap): {} frames, worst {:.1} ms; not blended {}; t in fifths {:?}; lag {:.1}-{:.1} ms; draw avg {:.1} max {:.1} ms; steps late {} (max {:.1} ms), game work avg {:.1} max {:.1} ms, resumed late by up to {:.1} ms",
+            s.frames,
+            s.frames as f64 / span,
+            s.steps,
+            s.steps as f64 / span,
+            s.gaps,
+            s.gap_max,
+            s.judder,
+            s.judder_max,
+            s.not_blended,
+            s.fifths,
+            s.lag.0,
+            s.lag.1,
+            s.draw_sum / s.frames.max(1) as f64,
+            s.draw_max,
+            s.late,
+            s.late_max,
+            s.work_sum / s.steps.max(1) as f64,
+            s.work_max,
+            s.over_max,
+        );
+        let last = s.last;
+        *s = Smooth { last, ..Smooth::default() };
+    }
+}
+
+/// A game step at 60 fps (`hioctane::present`): how late its picture was (ms past its due time; negative: early),
+/// the game's work for it, how late the game went on after the last step's frames (ms past the planned time).
+pub fn smooth_step(late: f64, work: f64, over: f64) {
+    if !smooth_on() {
+        return;
+    }
+    let mut g = SMOOTH.lock().unwrap();
+    let s = g.get_or_insert_with(Smooth::default);
+    s.steps += 1;
+    if late > 2.0 {
+        s.late += 1;
+    }
+    s.late_max = s.late_max.max(late);
+    s.work_sum += work;
+    s.work_max = s.work_max.max(work);
+    s.over_max = s.over_max.max(over);
+}
+
+/// `SR_HIO_BLEND_LOG` (tests): how far between the steps the frames fall, every 600 frames.
+fn blend_log(t: Option<f64>) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("SR_HIO_BLEND_LOG").is_some()) {
+        return;
+    }
+    static HIST: Mutex<([u32; 6], u32)> = Mutex::new(([0; 6], 0));
+    let mut h = HIST.lock().unwrap();
+    match t {
+        Some(t) => h.0[((t * 5.0) as usize).min(5)] += 1,
+        None => h.1 += 1,
+    }
+    if h.0.iter().sum::<u32>() + h.1 >= 600 {
+        crate::info!("hio blend: t in fifths {:?} (1.0: {}), not blended {}", &h.0[..5], h.0[5], h.1);
+        *h = ([0; 6], 0);
+    }
+}
+
 /// The native view of a frame: the engine's camera, projection, fog and sky, the world around it.
 fn frame_data(fs: &FrameState, meshes: Vec<FrameMesh>, sky_tex: Option<u32>, dac: &[[u8; 3]; 256]) -> FrameData {
     let q = 1.0 / 16384.0;
-    let mm = fs.matrix.map(|v| v as f32 * q);
+    let (cp, cm) = fs.cam_f.unwrap_or((fs.pos.map(|v| v as f64), fs.matrix.map(|v| v as f64)));
+    let mm = cm.map(|v| (v * q) as f32);
     let rot = [mm[0], mm[1], mm[2], -mm[3], -mm[4], -mm[5], mm[6], mm[7], mm[8]];
-    let pos = [LIFT * fs.pos[0] as f64, LIFT * fs.pos[2] as f64, -LIFT * fs.pos[1] as f64];
+    let pos = [LIFT * cp[0], LIFT * cp[2], -LIFT * cp[1]];
     let fog_rgb = rgb(dac, 255);
     let proj = Projection { center: fs.centre, scale: [fs.focal, fs.focal], near: 64.0, far: fs.far + 1024.0 };
     let (w, h) = (fs.size.0 as f32, fs.size.1 as f32);
@@ -1098,13 +1567,17 @@ fn underlay(b: &mut dyn crate::glide::Backend, size: (u32, u32), pixels: &mut [u
     n.shown += 1;
     let pending = n.take_pending();
     let pal = palette_hash();
-    if pending.is_some() {
-        n.last = pending.clone();
+    let fresh = pending.is_some();
+    if let Some(step) = pending {
+        n.history.push_back(step);
+        while n.history.len() > 4 {
+            n.history.pop_front();
+        }
         n.last_pal = pal;
     }
     if n.key.is_none() {
         // the race's own pictures (a world was drawn for them) before the native view
-        if pending.is_some() {
+        if fresh {
             n.seen.resize(256, 0);
             for &i in pixels.iter() {
                 n.seen[i as usize] += 1;
@@ -1131,20 +1604,35 @@ fn underlay(b: &mut dyn crate::glide::Backend, size: (u32, u32), pixels: &mut [u
         }
     }
     let k = n.key?;
-    let shown = match pending.filter(|_| n.uploaded.is_some()) {
-        Some(p) => Some(p),
-        None if n.uploaded.is_some() && pal == n.last_pal && pixels.iter().any(|&i| i == k) => n.last.clone(),
-        None => None,
-    };
-    let Some((fs, world)) = shown.filter(|p| p.0.size == size) else {
+    // this picture's step, or (a picture without a new world that still shows the key, under the race's palette:
+    // a pause; or 60 fps, an in-between frame) the last
+    let t0 = std::time::Instant::now();
+    let mut blended: Option<Option<(f64, std::time::Instant)>> = None;
+    let newest = n.history.back().filter(|s| s.fs.size == size);
+    let shown = newest.is_some() && n.uploaded.is_some() && (fresh || (pal == n.last_pal && pixels.iter().any(|&i| i == k)));
+    let picked = shown.then(|| {
+        let newest = n.history.back().unwrap();
+        if crate::interp::enabled() {
+            let at = crate::vga::show_at();
+            if let Some((fs, meshes, t, w)) = in_between(&n.history, at, &mut n.lag) {
+                blend_log(Some(t));
+                blended = Some(Some((t, w)));
+                return (fs, meshes);
+            }
+            blended = Some(None);
+            blend_log(None);
+        }
+        (newest.fs, newest.meshes.clone())
+    });
+    let Some((fs, world)) = picked else {
         // not native (a menu): clear what the native view left (both buffers and one more)
         if std::mem::take(&mut n.native_on) {
             n.clears_due = 3;
         }
         if n.clears_due > 0 {
             n.clears_due -= 1;
-            if let Some((fs, _)) = &n.last {
-                let mut fd = frame_data(fs, Vec::new(), None, &crate::vga::palette());
+            if let Some(last) = n.history.back() {
+                let mut fd = frame_data(&last.fs, Vec::new(), None, &crate::vga::palette());
                 fd.views[0].clear = Some([0, 0, 0, 255]);
                 fd.views[0].fog = None;
                 fd.views[0].sky = None;
@@ -1158,15 +1646,21 @@ fn underlay(b: &mut dyn crate::glide::Backend, size: (u32, u32), pixels: &mut [u
     n.native_on = true;
     let sky_tex = n.built.as_ref().and_then(|b| b.1.sky_texture);
     let mut fd = frame_data(&fs, world, sky_tex, &crate::vga::palette());
-    if n.atlas.dirty {
-        if let Some(st) = n.built.as_ref().and_then(|b| b.1.sprites.as_ref()) {
-            fd.texture_updates.push((st.tex, n.atlas.pixels.clone()));
+    if !n.atlas.dirty.is_empty() || n.atlas.whole {
+        match n.built.as_ref().and_then(|b| b.1.sprites.as_ref()).map(|st| st.tex) {
+            Some(tex) => fd.texture_updates = n.atlas.take_updates(tex),
+            None => {
+                n.atlas.dirty.clear();
+                n.atlas.whole = false;
+            }
         }
-        n.atlas.dirty = false;
     }
     if let Err(e) = b.native_frame(&fd).and_then(|_| b.native_view(&fd, 0).map(|_| ())) {
         crate::warn!("hio native: {e}");
         return None;
+    }
+    if let Some(b) = blended {
+        smooth_frame(t0, crate::vga::show_at(), b, n.lag.lag);
     }
     if n.shown % 600 == 1 {
         crate::debug!("hio native: picture {}: camera {:?}, focal {}, fog {}..{}", n.shown, fs.pos, fs.focal, fs.fade, fs.far);
@@ -1195,7 +1689,14 @@ pub fn present(_m: &Machine) {
     let mut g = NATIVE.lock().unwrap();
     let n = g.get_or_insert_with(Native::default);
     n.shown += 1;
-    let Some((fs, world)) = n.take_pending() else { return };
+    let Some(step) = n.take_pending() else { return };
+    // (SR_HIO_CPU_MID: also the frame halfway from the step before, as the 60 fps frames blend them)
+    let mid = std::env::var_os("SR_HIO_CPU_MID").is_some().then(|| n.history.back().map(|a| blend(a, &step, 0.5))).flatten().flatten();
+    n.history.push_back(step.clone());
+    while n.history.len() > 4 {
+        n.history.pop_front();
+    }
+    let (fs, world) = (step.fs, step.meshes);
     let atlas = n.atlas.pixels.clone();
     let Some((_, built)) = &mut n.built else { return };
     if let Some(t) = built.sprites.as_ref().map(|s| s.tex as usize) {
@@ -1225,6 +1726,15 @@ pub fn present(_m: &Machine) {
         out.extend([(c >> 16) as u8, (c >> 8) as u8, c as u8]);
     }
     let _ = std::fs::write(dir.join(format!("cpu{}.ppm", n.shown)), &out);
+    if let Some((mfs, mmeshes)) = mid {
+        let fd = frame_data(&mfs, mmeshes, built.sky_texture, &dac);
+        let rgbs = cpu_render(&built.scene, &fd.meshes, &fd.views[0], w as usize, h as usize);
+        let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+        for c in rgbs {
+            out.extend([(c >> 16) as u8, (c >> 8) as u8, c as u8]);
+        }
+        let _ = std::fs::write(dir.join(format!("cpu{}_mid.ppm", n.shown)), &out);
+    }
     crate::info!("hio native: pictures of frame {} written (camera {:?}, matrix {:?}, focal {}, sprites {:?})", n.shown, fs.pos, fs.matrix, fs.focal, n.frame_sprites);
 }
 
@@ -1313,7 +1823,8 @@ fn cpu_render(sc: &SceneData, meshes: &[FrameMesh], v: &View, w: usize, h: usize
                     (cam.proj.center[0] as f64 + cam.proj.scale[0] as f64 * e[0] * iz, cam.proj.center[1] as f64 + cam.proj.scale[1] as f64 * e[1] * iz, iz, uv[0] as f64 * iz, uv[1] as f64 * iz, c.map(|v| v * iz))
                 });
                 let area = (sp[1].0 - sp[0].0) * (sp[2].1 - sp[0].1) - (sp[2].0 - sp[0].0) * (sp[1].1 - sp[0].1);
-                if area.abs() < 1e-9 {
+                // (on the screen, y down: clockwise when area > 0)
+                if area.abs() < 1e-9 || (mat.cull == Cull::Clockwise && area > 0.0) || (mat.cull == Cull::CounterClockwise && area < 0.0) {
                     continue;
                 }
                 let x0 = sp.iter().map(|p| p.0).fold(f64::MAX, f64::min).floor().max(0.0);

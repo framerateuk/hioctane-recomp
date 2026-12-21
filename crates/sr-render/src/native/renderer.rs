@@ -1085,14 +1085,30 @@ impl NativeRenderer {
     pub fn begin_frame(&mut self, frame: &FrameData) -> Result<(), String> {
         let Some(sc) = &self.scene else { return Ok(()) };
         // new pixels for textures (converted as at upload, every packed variant of the texture's own size)
-        for (t, pixels) in &frame.texture_updates {
-            let Some((w, h, format, variants)) = sc.tex_variants.get(t) else { continue };
-            let td = TextureData { width: *w, height: *h, format: format.clone(), pixels: pixels.clone(), mipmaps: Mipmaps::None, key: None };
+        for u in &frame.texture_updates {
+            let Some((w, h, format, variants)) = sc.tex_variants.get(&u.texture) else { continue };
+            // the whole texture, or a rectangle of it (only the rectangle converted and written)
+            let [x, y, rw, rh] = u.rect.unwrap_or([0, 0, *w, *h]);
+            if rw == 0 || rh == 0 || x + rw > *w || y + rh > *h {
+                continue;
+            }
+            let td = TextureData { width: rw, height: rh, format: format.clone(), pixels: u.pixels.clone(), mipmaps: Mipmaps::None, key: None };
             if td.pixels.len() < prepare::texel_bytes(&td) {
                 continue;
             }
+            let bx = D3D11_BOX { left: x, top: y, front: 0, right: x + rw, bottom: y + rh, back: 1 };
             for &(g, layer, key, levels) in variants {
                 let Some(tex) = sc.array_tex.get(g as usize) else { continue };
+                if u.rect.is_some() {
+                    if levels > 1 {
+                        continue;
+                    }
+                    let lv = prepare::texture_levels_as(&td, key, rw, rh, 1);
+                    if let Some((lw, _, px)) = lv.first() {
+                        unsafe { self.ctx.UpdateSubresource(tex, layer, Some(&bx), px.as_ptr() as *const _, lw * 4, 0) };
+                    }
+                    continue;
+                }
                 let lv = prepare::texture_levels_as(&TextureData { mipmaps: if levels > 1 { Mipmaps::Generate } else { Mipmaps::None }, ..td.clone() }, key, *w, *h, levels);
                 for (i, (lw, _, px)) in lv.iter().enumerate() {
                     unsafe { self.ctx.UpdateSubresource(tex, i as u32 + layer * levels, None, px.as_ptr() as *const _, lw * 4, 0) };

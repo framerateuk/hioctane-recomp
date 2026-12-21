@@ -107,6 +107,10 @@ pub fn init(m: &mut Machine) -> Result<(), String> {
         px: Vec::new(),
         mask: Vec::new(),
         frames: 0,
+        draw_avg: 0.0,
+        slot_avg: 1.0 / 60.0,
+        last_display: None,
+        last_block: None,
         last_report: std::time::Instant::now(),
     });
     Ok(())
@@ -334,6 +338,13 @@ struct Presenter {
     mask: Vec<bool>,
     /// frames shown since the last debug report, and when that was
     frames: u32,
+    /// Running average of a frame's composing time (seconds), for the in-between frames' timing.
+    draw_avg: f64,
+    /// The time between the display's refreshes as seen (the waits for a free slot), seconds.
+    slot_avg: f64,
+    /// 60 fps: when the last frame was to be shown (the refresh grid); when the last wait that had to wait ended.
+    last_display: Option<std::time::Instant>,
+    last_block: Option<std::time::Instant>,
     last_report: std::time::Instant,
 }
 
@@ -353,16 +364,154 @@ pub fn set_underlay(f: Underlay) {
     let _ = UNDERLAY.set(f);
 }
 
+static SHOW_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+
+/// When the frame being composed is expected on screen (the in-between frames' time; now if none).
+pub fn show_at() -> std::time::Instant {
+    SHOW_AT.lock().unwrap().unwrap_or_else(std::time::Instant::now)
+}
+
 /// The game finished a frame (its frame wait): show the picture. Guest thread only.
 pub fn frame() {
+    frame_until(None);
+}
+
+/// As `frame`; with `next` (60 fps, the native view: the due time of the game's next step) the picture is shown at
+/// every display refresh until the game's next step is due by the refresh to come, each time over the 3D layer as it
+/// will look when on screen (the underlay's in-between frames, at `show_at`). The frames' times are kept on the
+/// refresh grid (each one refresh after the last; the wait for a free slot ends as the last is shown, which keeps the
+/// grid in step). Once a frame is given to the display, if the game's next step is due by the refresh after that
+/// frame's, the game goes on at once: it has that whole refresh for its work, and its picture waits for the next
+/// free slot like any frame.
+pub fn frame_until(next: Option<std::time::Instant>) {
+    use std::time::{Duration, Instant};
     let mut guard = PRESENTER.lock().unwrap();
     let Some(p) = guard.as_mut() else { return };
+    let mut shown = false;
+    let mut last_swap = Instant::now();
+    for _ in 0..12 {
+        let est = Duration::from_secs_f64(p.draw_avg.max(0.001));
+        let mut at = Instant::now() + est;
+        if next.is_some() {
+            // the frame rate limit (VSync off: then the display takes every frame at once)
+            let cap = crate::interp::fps_cap();
+            if shown && cap > 0 {
+                std::thread::sleep((last_swap + Duration::from_secs_f64(1.0 / cap as f64)).saturating_duration_since(Instant::now()));
+            }
+            let Some(b) = p.backend.as_mut() else { break };
+            let w0 = Instant::now();
+            let ready = b.wait_ready(Duration::from_millis(50));
+            let t = Instant::now();
+            let blocked = t - w0 > Duration::from_micros(1500);
+            let ms = |d: f64| d * 1000.0;
+            let signed = |a: Instant, b: Instant| if a >= b { (a - b).as_secs_f64() } else { -(b - a).as_secs_f64() };
+            if blocked {
+                // the display's refresh time: gaps between waits that waited, a refresh apart (not two)
+                if let Some(l) = p.last_block {
+                    let gap = (t - l).as_secs_f64();
+                    if gap > 0.003 && gap < p.slot_avg * 1.5 {
+                        p.slot_avg = p.slot_avg * 0.95 + gap * 0.05;
+                    }
+                }
+                p.last_block = Some(t);
+                // the grid: the wait ends as the last frame is shown
+                if let Some(d) = p.last_display {
+                    let off = signed(t, d);
+                    timing_note(|s| {
+                        s.blocked += 1;
+                        s.phase.0 += ms(off);
+                        s.phase.1 = s.phase.1.min(ms(off));
+                        s.phase.2 = s.phase.2.max(ms(off));
+                    });
+                    if off.abs() > 0.004 {
+                        p.last_display = Some(t);
+                        timing_note(|s| s.resync += 1);
+                    } else {
+                        p.last_display = Some(if off >= 0.0 { d + Duration::from_secs_f64(off * 0.1) } else { d - Duration::from_secs_f64(-off * 0.1) });
+                    }
+                }
+            } else {
+                timing_note(|s| s.immediate += 1);
+            }
+            let slot = Duration::from_secs_f64(p.slot_avg);
+            // this frame's refresh: the one after the last frame's, or later when it cannot be drawn by then
+            let mut d = match p.last_display {
+                Some(l) if t.saturating_duration_since(l) < Duration::from_millis(100) => l + slot,
+                _ => t + slot,
+            };
+            let mut missed = 0;
+            while d < t + est + Duration::from_millis(1) {
+                d += slot;
+                missed += 1;
+            }
+            if shown && !ready {
+                break;
+            }
+            if missed > 0 {
+                timing_note(|s| s.missed += missed);
+            }
+            at = d;
+        }
+        let t0 = Instant::now();
+        *SHOW_AT.lock().unwrap() = Some(at);
+        let Some((w, h, pal)) = compose(p, !shown) else { break };
+        let took = t0.elapsed().as_secs_f64();
+        p.draw_avg = if p.draw_avg == 0.0 { took } else { p.draw_avg * 0.9 + took * 0.1 };
+        let Some(b) = p.backend.as_mut() else { break };
+        b.swap(if next.is_some() { 0 } else { 1 });
+        last_swap = Instant::now();
+        if next.is_some() {
+            p.last_display = Some(at);
+        }
+        if !shown {
+            dump(p, w, h, &pal);
+        }
+        shown = true;
+        // the game's step due by the next frame's refresh: the game goes on now
+        match next {
+            Some(nr) if nr > at + Duration::from_secs_f64(p.slot_avg) => {}
+            _ => break,
+        }
+    }
+    let slot = p.slot_avg;
+    timing_note(|s| s.slot = slot * 1000.0);
+    *SHOW_AT.lock().unwrap() = None;
+}
+
+/// The 60 fps frames' timing since the last `take_timing`: waits that waited and those that did not, the waits'
+/// ends against the grid (ms: sum, min, max), grid resyncs, refreshes missed, the refresh time (ms).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Timing {
+    pub blocked: u32,
+    pub immediate: u32,
+    pub phase: (f64, f64, f64),
+    pub resync: u32,
+    pub missed: u32,
+    pub slot: f64,
+}
+
+static TIMING: Mutex<Option<Timing>> = Mutex::new(None);
+
+fn timing_note(f: impl FnOnce(&mut Timing)) {
+    let mut g = TIMING.lock().unwrap();
+    f(g.get_or_insert_with(|| Timing { phase: (0.0, f64::MAX, f64::MIN), ..Timing::default() }));
+}
+
+pub fn take_timing() -> Timing {
+    TIMING.lock().unwrap().take().unwrap_or_default()
+}
+
+/// The picture from video memory over the 3D layer, given to the backend (not shown yet). `first`: the game's new
+/// picture (the debug report counts it). None: no picture (text mode, VGA off).
+fn compose(p: &mut Presenter, first: bool) -> Option<(u32, u32, [[u8; 3]; 256])> {
     let snap = {
         let s = SHARED.lock().unwrap();
         if enabled() { snapshot(&s, &mut p.pixels) } else { None }
     };
-    let Some((w, h, pal)) = snap else { return };
-    p.frames += 1;
+    let (w, h, pal) = snap?;
+    if first {
+        p.frames += 1;
+    }
     if crate::log::enabled(crate::log::Level::Debug) && p.last_report.elapsed().as_secs() >= 2 {
         use std::sync::atomic::Ordering::Relaxed;
         let drawn = p.pixels.iter().filter(|&&i| i != 0).count();
@@ -402,8 +551,12 @@ pub fn frame() {
         }
         let part = crate::glide::LfbPart { x0: 0, x1: w, y0: 0, y1: h, anchor: 0 };
         b.lfb_write((0, 0, w, h), &p.px, &p.mask, &[part], None, &[]);
-        b.swap(1);
     }
+    Some((w, h, pal))
+}
+
+/// `SR_VGA_DUMP` (diagnostics): the picture now and then, when it changed.
+fn dump(p: &mut Presenter, w: u32, h: u32, pal: &[[u8; 3]; 256]) {
     if let Some((dir, every)) = &p.dump {
         if p.last_dump.elapsed().as_millis() as u64 >= *every && p.dumped < 2000 {
             p.last_dump = std::time::Instant::now();

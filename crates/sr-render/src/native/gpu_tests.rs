@@ -1380,7 +1380,8 @@ fn lookup_sprites_update_blend_and_have_holes() {
     };
     let mut v = view();
     v.clear = Some([0, 0, 200, 255]);
-    let draw = |mat: u32, alpha: u8, updates: Vec<(u32, Vec<u8>)>| {
+    let whole = |pixels: Vec<u8>| TextureUpdate { texture: 4, rect: None, pixels };
+    let draw = |mat: u32, alpha: u8, updates: Vec<TextureUpdate>| {
         let mut quad = square(mat, 0.0, 0.0, 0.0, 4000.0, [42, 0, 0, alpha]);
         quad.ranges[0].material = mat;
         let frame = FrameData { views: vec![v.clone()], meshes: vec![FrameMesh { origin: [0.0, 0.0, 1000.0], mesh: quad }], texture_updates: updates, ..Default::default() };
@@ -1393,13 +1394,18 @@ fn lookup_sprites_update_blend_and_have_holes() {
     assert_eq!(h.color_at(&c, 20, 24), [0, 0, 200, 255], "keyed, nothing yet");
     // the left half index 70 (opaque), the right half a hole
     let px: Vec<u8> = (0..64 * 64).flat_map(|i| if i % 64 < 32 { [70, 255] } else { [0, 0] }).collect();
-    let c = draw(0, 255, vec![(4, px)]);
+    let c = draw(0, 255, vec![whole(px.clone())]);
     assert_eq!(h.color_at(&c, 20, 24), [60, 24, 40, 255], "keyed, index 70 after the update");
     assert_eq!(h.color_at(&c, 44, 24), [0, 0, 200, 255], "keyed, the hole");
+    // then a rectangle (the right half) written with index 70 too: only it changes
+    let right = TextureUpdate { texture: 4, rect: Some([32, 0, 32, 64]), pixels: (0..32 * 64).flat_map(|_| [70u8, 255]).collect() };
+    let c = draw(0, 255, vec![whole(px), right]);
+    assert_eq!(h.color_at(&c, 20, 24), [60, 24, 40, 255], "keyed, the left half as it was");
+    assert_eq!(h.color_at(&c, 44, 24), [60, 24, 40, 255], "keyed, the rectangle written");
     // blended at alpha 128: half the table colour over the clear colour; the hole leaves it as it is (`Harness::native`
     // uploads the scene again: the update again)
     let px: Vec<u8> = (0..64 * 64).flat_map(|i| if i % 64 < 32 { [70, 255] } else { [0, 0] }).collect();
-    let c = draw(1, 128, vec![(4, px)]);
+    let c = draw(1, 128, vec![whole(px)]);
     let l = h.color_at(&c, 20, 24);
     assert!(l[0].abs_diff(30) <= 2 && l[1].abs_diff(12) <= 2 && l[2].abs_diff(120) <= 2, "blended, index 70: {l:?}");
     assert_eq!(h.color_at(&c, 44, 24)[..3], [0, 0, 200], "blended, the hole");

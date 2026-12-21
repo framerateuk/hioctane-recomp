@@ -525,10 +525,20 @@ pub struct FrameData {
     /// between the two steps' pictures of the entry (its [`AnimSource::Phase`] texture frame;
     /// [`Dissolve`]). Empty or [`Dissolve::NONE`]: the frame of [`Instance::phase`] only.
     pub dynamic_dissolve: Vec<Dissolve>,
-    /// New pixels for textures of the scene, from this frame on: (texture, pixels in the
-    /// texture's own size and format). The scene's other textures are kept; a texture made
-    /// for this (sprites met during a race) avoids uploading the scene again.
-    pub texture_updates: Vec<(u32, Vec<u8>)>,
+    /// New pixels for textures of the scene, from this frame on, in order. The scene's other
+    /// textures are kept; a texture made for this (sprites met during a race) avoids uploading
+    /// the scene again.
+    pub texture_updates: Vec<TextureUpdate>,
+}
+
+/// [`FrameData::texture_updates`]: a texture's texels replaced, all of them (`rect` None:
+/// `pixels` in the texture's own size and format) or a rectangle's (x, y, width, height:
+/// `pixels` its rows, in the texture's format; textures without mipmaps only).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextureUpdate {
+    pub texture: u32,
+    pub rect: Option<[u32; 4]>,
+    pub pixels: Vec<u8>,
 }
 
 /// [`FrameData::dynamic_dissolve`]: the texels drawn are `(1 - t)` of the picture at the

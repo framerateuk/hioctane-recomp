@@ -31,10 +31,18 @@ const TICK: u32 = 0x4e470;
 const TICK_HZ: u32 = 120;
 /// Game turns (pictures) a second: see `pace`.
 const FRAME_HZ: f64 = 22.0;
+/// The menus' pictures a second (not the game speed: on DOS they ran as fast as the PC drew them; tested 21 Dec
+/// 2026: at 22 "the menu is still slow, I checked DOSBox and it's quite fast"; at 60 "a little too fast, it's hard
+/// to go up just one option with the dpad": the menus move while an arrow is held).
+const MENU_HZ: f64 = 40.0;
+/// The world pass (`26b40`): a race picture (paced to the game speed); pictures without it are menus.
+const WORLD_PASS: u32 = 0x26b40;
+static WORLD_DRAWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn install(m: &mut Machine) -> Result<(), String> {
     m.core_only = true;
-    crate::interp::set_enabled(false);
+    // the 60 fps setting: the native view's in-between frames (`hioctane_scene`, `vga::frame_until`)
+    crate::interp::set_enabled(m.options.interpolate);
     use super::strt3fx::{CSTART_BYTES, cstart_dos4g};
     m.install_hook_arg("cstart: DOS/4GW environment setup", CSTART_AT, CSTART_BYTES, cstart_dos4g, CSTART)?;
 
@@ -96,6 +104,7 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
     // VESA 100h, ends in `call` + `ret` with no place for an observer; the game's modes are 1 and 8.)
     m.install_observer("screen copy done (320x200)", 0x5c56e, present)?;
     m.install_observer("screen copy done (640x480)", 0x5d95c, present)?;
+    m.install_observer("the world pass (a race picture: the game speed)", WORLD_PASS, world_pass)?;
 
     super::strt3fx::install_observers(m);
 
@@ -236,35 +245,87 @@ fn system(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
 /// frame; DOSBox at twice the cycles races twice as fast). the DOSBox Pure (77,000 cycles x 1.6) gives about
 /// 31 turns a second on the starting grid, slower on busy tracks: it ran as fast as the PC allowed. The pictures are
 /// paced to the player's game speed (`pacing::game_hz`, the settings' Gameplay tab, 15..30), 22 a second by default
-/// (a player, 21 Dec 2026: "22 felt much more like the game felt"; at 30 the busy tracks race too fast). `SR_FRAME_HZ` overrides both (tests; 0 = unpaced).
-fn pace() {
+/// (a player, 21 Dec 2026: "22 felt much more like the game felt"; at 30 the busy tracks race too fast). The menus (no
+/// world drawn for the picture) at `MENU_HZ`. `SR_FRAME_HZ` overrides all of it (tests; 0 = unpaced).
+/// The step's due time and the time between steps (None: unpaced); not waited for.
+fn pace() -> Option<(std::time::Instant, std::time::Duration)> {
     use std::cell::Cell;
     use std::time::{Duration, Instant};
     static FORCED: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    let race = WORLD_DRAWN.swap(false, std::sync::atomic::Ordering::Relaxed);
     let hz = FORCED.get_or_init(|| std::env::var("SR_FRAME_HZ").ok().and_then(|v| v.parse().ok())).unwrap_or_else(|| match crate::pacing::game_hz() {
+        _ if !race => MENU_HZ,
         0 => FRAME_HZ,
         n => n as f64,
     });
     if hz <= 0.0 {
-        return;
+        return None;
     }
     thread_local! { static NEXT: Cell<Option<Instant>> = const { Cell::new(None) }; }
     NEXT.with(|next| {
         let now = Instant::now();
         // behind by more than a few frames (loading, a pause): start again from now
         let base = next.get().filter(|d| now.saturating_duration_since(*d) < Duration::from_millis(100)).unwrap_or(now);
-        let deadline = base + Duration::from_secs_f64(1.0 / hz);
+        let period = Duration::from_secs_f64(1.0 / hz);
+        let deadline = base + period;
         next.set(Some(deadline));
-        if deadline > now {
-            std::thread::sleep(deadline - now);
-        }
-    });
+        Some((deadline, period))
+    })
+}
+
+fn world_pass(_: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
+    WORLD_DRAWN.store(true, std::sync::atomic::Ordering::Relaxed);
+    HookResult::Resume(tramp)
+}
+
+fn sleep_until(t: std::time::Instant) {
+    let now = std::time::Instant::now();
+    if t > now {
+        std::thread::sleep(t - now);
+    }
 }
 
 /// A finished picture is in the VESA window: shown, and the cooperative timer served (the frame's ticks and
 /// keys).
 fn present(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
-    pace();
+    use std::time::{Duration, Instant};
+    thread_local! {
+        /// When the last picture went back to the game; the game's work per step, averaged (60 fps).
+        static LEFT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+        static WORK: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::from_millis(8)) };
+        /// (SMOOTHLOG) this step's work and how late the game went on after the last step's frames.
+        static LAST_WORK: std::cell::Cell<(f64, f64)> = const { std::cell::Cell::new((0.0, 0.0)) };
+    }
+    if let Some(l) = LEFT.with(|l| l.take()) {
+        let took = l.elapsed();
+        LAST_WORK.with(|c| c.set((took.as_secs_f64() * 1000.0, c.get().1)));
+        if took < Duration::from_millis(100) {
+            WORK.with(|w| w.set(w.get().mul_f64(0.9) + took.mul_f64(0.1)));
+        }
+    }
+    let step = pace();
+    // 60 fps (the interpolated frame rate, a race under the native view): the picture at every display refresh
+    // until the game must go on (its next step due, less its work), each frame of the view where it will be when
+    // shown; else the picture once, at its step's time
+    let smooth = crate::interp::enabled() && super::hioctane_scene::smooth_active();
+    let resume = match step {
+        Some((due, period)) if smooth => {
+            // (the game goes on up to two refreshes before its step is due: never sooner)
+            sleep_until(due - Duration::from_millis(40).min(period * 9 / 10));
+            super::hioctane_scene::set_step_at(due);
+            let now = Instant::now();
+            let late = if now >= due { (now - due).as_secs_f64() } else { -(due - now).as_secs_f64() } * 1000.0;
+            let (work, over) = LAST_WORK.with(|c| c.get());
+            super::hioctane_scene::smooth_step(late, work, over);
+            Some(due + period)
+        }
+        Some((due, _)) => {
+            sleep_until(due);
+            super::hioctane_scene::set_step_at(due);
+            None
+        }
+        None => None,
+    };
     super::hioctane_survey::frame(m);
     super::hioctane_scene::present(m);
     super::hioctane_sprites::frame();
@@ -274,7 +335,16 @@ fn present(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
             s.cooperative_frame();
         }
     }
-    crate::vga::frame();
+    match resume {
+        Some(r) => {
+            // the frames until the refresh by which the next step is due
+            crate::vga::frame_until(Some(r));
+            let over = Instant::now().saturating_duration_since(r).as_secs_f64() * 1000.0;
+            LAST_WORK.with(|c| c.set((c.get().0, over)));
+        }
+        None => crate::vga::frame(),
+    }
     crate::stop_point(m);
+    LEFT.with(|l| l.set(Some(Instant::now())));
     HookResult::Resume(tramp)
 }
