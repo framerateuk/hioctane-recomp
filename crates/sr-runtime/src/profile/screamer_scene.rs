@@ -982,6 +982,7 @@ fn frame_data(a: &Addrs, fs: &FrameState, sky_tex: Option<u32>, dac: &[[u8; 3]; 
         t: [t0 as f32, (t0 + rows / 2.0) as f32],
         horizon: (rows * k) as f32,
         ground: Some(rgb(fs.ground)),
+        axes: None,
     });
     let view = View {
         camera: Camera { pos, rot, proj },

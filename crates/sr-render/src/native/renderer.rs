@@ -183,6 +183,8 @@ struct ViewCb {
 struct ScreenCb {
     rect: [f32; 4],
     st: [f32; 4],
+    /// texels at the corners (x1, y0) and (x0, y1): the mapping is affine (`SkyQuads::corners`)
+    st2: [f32; 4],
     color: [f32; 4],
     mode: [u32; 4],
 }
@@ -1635,11 +1637,11 @@ impl NativeRenderer {
         let layer = sc.sky_layers.get(&sky.texture).copied();
         let mut quads: Vec<ScreenCb> = Vec::with_capacity(2);
         if let (Some((rect, st)), Some((_, l))) = (q.sky, layer) {
-            quads.push(ScreenCb { rect: ndc(rect), st: [st[0] / 256.0, st[1] / 256.0, st[2] / 256.0, st[3] / 256.0], color: [1.0; 4], mode: [1, l, 0, 0] });
+            quads.push(ScreenCb { rect: ndc(rect), st: st.map(|v| v / 256.0), st2: q.corners.map(|v| v / 256.0), color: [1.0; 4], mode: [1, l, 0, 0] });
         }
         if let (Some(rect), Some(g)) = (q.ground, sky.ground) {
             let c = [((g >> 16) & 0xff) as f32 / 255.0, ((g >> 8) & 0xff) as f32 / 255.0, (g & 0xff) as f32 / 255.0, 1.0];
-            quads.push(ScreenCb { rect: ndc(rect), st: [0.0; 4], color: c, mode: [0; 4] });
+            quads.push(ScreenCb { rect: ndc(rect), st: [0.0; 4], st2: [0.0; 4], color: c, mode: [0; 4] });
         }
         if quads.is_empty() {
             return Ok(());

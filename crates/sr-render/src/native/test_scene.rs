@@ -717,7 +717,7 @@ fn sky_for(c: &Camera, vp: [f32; 4]) -> Sky {
     let h = [f[0], 0.0, f[2]];
     let (y, z) = (c.rot[3] as f64 * h[0] + c.rot[5] as f64 * h[2], c.rot[6] as f64 * h[0] + c.rot[8] as f64 * h[2]);
     let horizon = p.center[1] + p.scale[1] * (y / z) as f32;
-    Sky { texture: SKY_TEXTURE, s, t: [255.0 - 0.5 * (horizon - vp[1]), 255.0], horizon, ground: Some(0x405040) }
+    Sky { texture: SKY_TEXTURE, s, t: [255.0 - 0.5 * (horizon - vp[1]), 255.0], horizon, ground: Some(0x405040), axes: None }
 }
 
 #[cfg(test)]

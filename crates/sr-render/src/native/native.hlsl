@@ -396,6 +396,7 @@ cbuffer ScreenCb : register(b1)
 {
     float4 rect;        // NDC x0, y0, x1, y1 (corners: 0 = (x0, y0), 1 = (x1, y0), 2 = (x0, y1), 3 = (x1, y1))
     float4 st;          // uv at (x0, y0) and (x1, y1)
+    float4 st2;         // uv at (x1, y0) and (x0, y1): affine over the quad
     float4 color;       // flat colour (untextured)
     uint4  smode;       // x: textured, y: layer
 };
@@ -411,7 +412,7 @@ ScreenPs vs_screen(uint id : SV_VertexID)
     ScreenPs o;
     float2 k = float2(id & 1, id >> 1);
     o.pos = float4(lerp(rect.x, rect.z, k.x), lerp(rect.y, rect.w, k.y), 0.0, 1.0);
-    o.uv = lerp(st.xy, st.zw, k);
+    o.uv = st.xy + k.x * (st2.xy - st.xy) + k.y * (st2.zw - st.xy);
     return o;
 }
 

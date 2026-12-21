@@ -650,6 +650,11 @@ pub struct Sky {
     pub horizon: f32,
     /// Ground colour below the horizon (`0xRRGGBB`), `None` = no ground quad.
     pub ground: Option<u32>,
+    /// An affine sky instead (Magic Carpet's engine, which rolls it with the camera): the
+    /// texels' change per game pixel along the screen's x and along its y, `(ds, dt)` each;
+    /// `s[0]`, `t[0]` are then the texel at the top left of the game's view (640 x 480 space)
+    /// and the sky covers the viewport down to `horizon`. `s[1]`, `t[1]` unused.
+    pub axes: Option<[[f32; 2]; 2]>,
 }
 
 /// A view's camera.

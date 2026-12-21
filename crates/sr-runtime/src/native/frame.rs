@@ -258,6 +258,7 @@ pub fn sky(cam: &GameCamera, map: &ViewMap, texture: u32, ground: u32) -> Sky {
         t: [(h.abs() / 2.0) as f32, (255.0 - te) as f32],
         horizon: horizon as f32,
         ground: (table(yb) < table(n1)).then_some(ground),
+        axes: None,
     }
 }
 

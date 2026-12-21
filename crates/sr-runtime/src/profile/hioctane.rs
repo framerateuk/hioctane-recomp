@@ -113,6 +113,8 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
     for (at, done) in [(0x291bd, 0x291e3), (0x29204, 0x29234), (0x29251, 0x2928b)] {
         m.install_hook_arg("joystick: gameport timing", at, &[0xb9, 0x10, 0x27, 0x00, 0x00, 0xfa], gameport_timing, done)?;
     }
+    // stage 4: the world through the native renderer (SR_HIO_NATIVE)
+    super::hioctane_scene::install(m)?;
     crate::segjit::SegJit::init(m, &[]);
     Ok(())
 }
@@ -258,6 +260,8 @@ fn pace() {
 /// keys).
 fn present(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
     pace();
+    super::hioctane_survey::frame(m);
+    super::hioctane_scene::present(m);
     super::s2_soft::note_tick_frame();
     if crate::time::cooperative_timer() {
         if let Some(s) = m.sched.as_ref() {

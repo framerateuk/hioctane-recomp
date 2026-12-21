@@ -154,7 +154,7 @@ fn square(material: u32, x: f32, y: f32, z: f32, size: f32, color: [u8; 4]) -> M
 }
 
 fn solid(w: u32, h: u32, c: [u8; 4]) -> TextureData {
-    TextureData { width: w, height: h, format: TexFormat::Rgba8, pixels: c.iter().copied().cycle().take((w * h * 4) as usize).collect(), mipmaps: Mipmaps::None }
+    TextureData { width: w, height: h, format: TexFormat::Rgba8, pixels: c.iter().copied().cycle().take((w * h * 4) as usize).collect(), mipmaps: Mipmaps::None, key: None }
 }
 
 // ---- depth: the native world and the Glide path share one depth buffer ----
@@ -764,9 +764,9 @@ fn sky_and_ground_fill_the_view() {
             px.extend_from_slice(&[s as u8, t as u8, 0, 255]);
         }
     }
-    let sky_tex = TextureData { width: 256, height: 256, format: TexFormat::Rgba8, pixels: px, mipmaps: Mipmaps::None };
+    let sky_tex = TextureData { width: 256, height: 256, format: TexFormat::Rgba8, pixels: px, mipmaps: Mipmaps::None, key: None };
     let scene = SceneData { textures: vec![sky_tex], ..Default::default() };
-    let sky = Sky { texture: 0, s: [0.0, 128.0], t: [0.0, 240.0], horizon: 240.0, ground: Some(0x204060) };
+    let sky = Sky { texture: 0, s: [0.0, 128.0], t: [0.0, 240.0], horizon: 240.0, ground: Some(0x204060), axes: None };
     let draw = |v: View, ext: f32| {
         h.clear([0.0; 4]);
         h.native(&scene, &FrameData { views: vec![v], ..Default::default() }, ext);
@@ -1007,7 +1007,7 @@ fn reflection_through_the_pipeline() {
             px.extend_from_slice(&[s as u8, t as u8, 7, 255]);
         }
     }
-    let env = TextureData { width: 256, height: 256, format: TexFormat::Rgba8, pixels: px, mipmaps: Mipmaps::None };
+    let env = TextureData { width: 256, height: 256, format: TexFormat::Rgba8, pixels: px, mipmaps: Mipmaps::None, key: None };
     let m = Material { wrap: [Wrap::Repeat; 2], texgen: TexGen::Reflection { scale: [1.0, 1.0], offset: [0.0, 0.0] }, ..Material::opaque(0) };
     // 4000 units across at 50000: u runs from 122 to 132 across it (v stays 0: r.z rounds
     // to -127 at every corner), 0.8 texels per target pixel
@@ -1172,7 +1172,7 @@ fn moving_objects_are_tested_and_faded() {
 fn full_width_view_reaches_every_edge() {
     let tex = solid(4, 4, [200, 100, 50, 255]);
     let scene = SceneData { textures: vec![tex], ..Default::default() };
-    let sky = Sky { texture: 0, s: [0.0, 4.0], t: [0.0, 4.0], horizon: 240.0, ground: Some(0x204060) };
+    let sky = Sky { texture: 0, s: [0.0, 4.0], t: [0.0, 4.0], horizon: 240.0, ground: Some(0x204060), axes: None };
     let dev = warp();
     let hw = device(D3D_DRIVER_TYPE_HARDWARE);
     for (w, h) in [(1280, 720), (1920, 1080), (1366, 768), (2560, 1080), (1024, 768), (960, 720), (1600, 900)] {

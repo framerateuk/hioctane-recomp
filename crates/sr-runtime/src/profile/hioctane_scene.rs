@@ -1,0 +1,814 @@
+//! Stage 4: Hi-Octane's world for the native renderer (`sr_scene`), read from the game's memory.
+//!
+//! The engine is Magic Carpet's (Retrodeck `games/windows/Hi Octane Recomp/PLAN.md`, "Stage 3 survey"). The level
+//! (`[b92f8]`) holds a grid of 256 columns x 160 rows of 12-byte cells at +62C8Ch: +0 the shade of the cell's corner
+//! (8.8: level 32 is the texel as it is, lower levels go toward the fog colour, higher ones toward black, through the
+//! shade table at `155cf8`), +2 the corner's height, +4 the cell's tile (`[dc660 + 4 n]`: 64 x 64 texels, rows of 256
+//! bytes) or, negative, a special cell (a 1Ah-byte record at level + 17EDCh: +0 a mask of stacked blocks, +2 the
+//! ground's tile, +6 a part per block, 16-byte records at level + 1E6DCh: tiles of the four sides, top and bottom,
+//! orientations), +0Ah high nibble the tile's orientation (an entry of the UV table at `a8d84`: (u, v) of the four
+//! corners). A cell's quad spans corners (c, r) to (c + 1, r + 1); a block at level L stands L cells (800h) above the
+//! corners' heights. The engine draws them row by row around the camera (`26b40`: `200a0` the row's corners,
+//! `22060` its cells: `21c00` a ground or top quad, `21d60` / `21e20` / `21ee0` / `21fa0` the walls, `21cb0` a
+//! bottom), each quad split in two by (column + row) parity, shaded per corner (type-0 records: Gouraud), the shade
+//! fading to 0 (the fog colour) between `[1183c4]` and `[1183bc]` of view distance. The grid changes in the race
+//! (moving cells' heights, the shades under lights), so the world is built at every drawn frame, as the engine does:
+//! the cells around the camera as one frame mesh; the scene holds the tiles (and the sky) of the track.
+//!
+//! Units here are the engine's: a cell is 800h wide (256 world units x 8), heights x 8; the scene's x is the column
+//! (2048 c), y the height (8 h), z minus the row (-2048 r). The engine's view is its Q14 matrix at `118390` applied
+//! to (point - camera) (camera words at `1183e8`: x, y, height), projected by the focal length `[a8c50]` about the
+//! view's centre with y up.
+//!
+//! `SR_HIO_NATIVE=1`: the world through the native renderer, the game's picture (cars, effects, HUD) over it: the
+//! game fills its view with a key index where it would draw its sky and skips every cell's ground and blocks (its
+//! objects are still collected and drawn). `SR_HIO_NATIVE=fake` (diagnostics, headless): the game draws as usual;
+//! `SR_HIO_CPU=DIR,FRAME[,FRAME...]` writes, at those shown frames, the game's picture and the
+//! scene drawn on the CPU with the same camera (`gameN.ppm`, `cpuN.ppm`).
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use crate::Machine;
+use crate::cpu::HookFrame;
+use crate::hooks::HookResult;
+use crate::mem;
+use crate::native::scene::{Camera, Fog, FrameData, FrameMesh, Material, Mesh, MeshRange, Mipmaps, Projection, SceneData, Sky, TexFormat, TextureData, Vertex, View, Wrap};
+
+// link addresses
+const LEVEL: u32 = 0xb92f8;
+const TILES: u32 = 0xdc660;
+const UV: u32 = 0xa8d84;
+const TOP_TURN: u32 = 0xa8c5c;
+const UNDER_TURN: u32 = 0xa8c9c;
+const SIDES: u32 = 0xa8d5c;
+const SHADES: u32 = 0x155cf8;
+const MATRIX: u32 = 0x118390;
+const CAM: u32 = 0x1183e8;
+const CENTRE: u32 = 0x1183b4;
+const FOCAL: u32 = 0xa8c50;
+const FAR: u32 = 0x1183bc;
+const FADE: u32 = 0x1183c4;
+const VIEW_CELLS: u32 = 0xa8c4c;
+const BUF: u32 = 0xb3ae4;
+const PITCH: u32 = 0xb3af0;
+const WIDTH: u32 = 0xb3af4;
+const HEIGHT: u32 = 0xb3af8;
+const SKY_ON: u32 = 0xbbc96;
+const SKY_PIC: u32 = 0x10eb10;
+const YAW: u32 = 0x10ec70;
+const ROLL: u32 = 0x10ec74;
+const SIN: u32 = 0xa9184;
+const COS: u32 = 0xa9984;
+/// In `26b40`: the sky's test (`mov ebp, [bbc96]`; eax = the pitch, not yet stored) and the code after the sky.
+const SKY_AT: u32 = 0x26c6b;
+const SKY_DONE: u32 = 0x26cca;
+/// In `22060`: after a cell's objects are collected (`mov al, [esi+0Ah]`), and the next cell.
+const CELL_AT: u32 = 0x22143;
+const CELL_NEXT: u32 = 0x22208;
+
+// offsets in the level
+const GRID: u32 = 0x62c8c;
+const SPECIALS: u32 = 0x17edc;
+const PARTS: u32 = 0x1e6dc;
+
+const COLS: i32 = 256;
+const ROWS: i32 = 160;
+const CELL: f64 = 2048.0;
+const LIFT: f64 = 8.0;
+/// Cells drawn around the camera's beyond the view distance.
+const MARGIN: i32 = 4;
+
+fn rd(a: u32) -> u32 {
+    unsafe { mem::rd32(a) }
+}
+fn rd16(a: u32) -> u32 {
+    (unsafe { mem::rd16(a) }) as u32
+}
+fn rd16s(a: u32) -> i32 {
+    (unsafe { mem::rd16(a) }) as i16 as i32
+}
+fn rd8(a: u32) -> u32 {
+    (unsafe { mem::rd8(a) }) as u32
+}
+
+fn mode() -> Option<&'static str> {
+    static M: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    M.get_or_init(|| std::env::var("SR_HIO_NATIVE").ok().filter(|v| v != "0")).as_deref()
+}
+fn fake() -> bool {
+    mode() == Some("fake")
+}
+/// `SR_HIO_NATIVE=skip` (diagnostics, headless): the game fills its view with the key and skips its world as under
+/// the native view, with no renderer (its pictures show what it still draws).
+fn skip() -> bool {
+    mode() == Some("skip")
+}
+const SKIP_KEY: u8 = 254;
+
+pub fn install(m: &mut Machine) -> Result<(), String> {
+    let Some(md) = mode() else { return Ok(()) };
+    m.install_observer("hio native: sky (the key under the native view)", SKY_AT, sky)?;
+    if !fake() {
+        m.install_observer("hio native: a cell's ground and blocks (skipped under the native view)", CELL_AT, cell)?;
+        if !skip() {
+            crate::vga::set_underlay(underlay);
+        }
+    }
+    crate::info!("hio native: on ({md})");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The scene
+
+struct Level {
+    base: u32,
+}
+
+impl Level {
+    fn cell(&self, c: i32, r: i32) -> u32 {
+        if (0..ROWS).contains(&r) { self.base + GRID + 12 * (((r as u32) << 8) | (c & 255) as u32) } else { self.base + GRID }
+    }
+    fn height(&self, c: i32, r: i32) -> f64 {
+        rd16s(self.cell(c, r) + 2) as f64
+    }
+    fn shade(&self, c: i32, r: i32) -> u32 {
+        rd16(self.cell(c, r))
+    }
+    fn tile(&self, c: i32, r: i32) -> i32 {
+        rd16s(self.cell(c, r) + 4)
+    }
+    fn turn(&self, c: i32, r: i32) -> u32 {
+        rd8(self.cell(c, r) + 0x0a) >> 4
+    }
+    fn special(&self, n: i32) -> u32 {
+        self.base + SPECIALS + 0x1a * n as u32
+    }
+    /// The cell's blocks (bit L: a block at level L), 0 for a plain cell.
+    fn mask(&self, c: i32, r: i32) -> u32 {
+        let t = self.tile(c, r);
+        if t < 0 { rd16(self.special(-t)) } else { 0 }
+    }
+}
+
+/// The (u, v) of the four corners (0..1) of each entry of the UV table (entries 0..15 the cells' and tops',
+/// 8..15 also the bottoms'; up to 32 as the tables could index).
+fn uv_entries(m: &Machine) -> Vec<[[f32; 2]; 4]> {
+    (0..32u32)
+        .map(|e| {
+            let at = m.img.link(UV) + 64 * e;
+            std::array::from_fn(|i| {
+                let q = |k: u32| (rd(at + 8 * i as u32 + k) as i32).clamp(0, 0x40_0000) as f32 / 4_194_304.0;
+                [q(0), q(4)]
+            })
+        })
+        .collect()
+}
+
+/// 0x00RRGGBB of the DAC's 6-bit values.
+fn palette() -> Box<[u32; 256]> {
+    let dac = crate::vga::palette();
+    let mut p = Box::new([0u32; 256]);
+    for (o, c) in p.iter_mut().zip(dac.iter()) {
+        let e = |v: u8| ((v as u32 & 63) << 2) | ((v as u32 & 63) >> 4);
+        *o = (e(c[0]) << 16) | (e(c[1]) << 8) | e(c[2]);
+    }
+    p
+}
+
+/// Colour of each shade level (0..64) through the shade table, per channel: the median ratio of a texel's shaded
+/// colour to its own; levels below 32 (toward the fog) stay at 1 (the vertex colour cannot brighten).
+fn shade_curve(m: &Machine, pal: &[u32; 256]) -> [[f32; 3]; 64] {
+    let t = m.img.link(SHADES);
+    let ch = |c: u32, k: usize| ((c >> (16 - 8 * k)) & 255) as f32;
+    let mut out = [[1.0f32; 3]; 64];
+    for (l, o) in out.iter_mut().enumerate().skip(33) {
+        for (k, v) in o.iter_mut().enumerate() {
+            let mut r: Vec<f32> = (0..256u32).filter(|&i| ch(pal[i as usize], k) > 24.0).map(|i| ch(pal[rd8(t + 256 * l as u32 + i) as usize], k) / ch(pal[i as usize], k)).collect();
+            if r.is_empty() {
+                continue;
+            }
+            r.sort_by(|a, b| a.total_cmp(b));
+            *v = r[r.len() / 2].clamp(0.0, 1.0);
+        }
+    }
+    out
+}
+
+struct Builder<'a> {
+    m: &'a Machine,
+    lv: Level,
+    curve: &'a [[f32; 3]; 64],
+    uv: &'a [[[f32; 2]; 4]],
+    origin: [f64; 3],
+    /// Per tile: vertices and indices.
+    tiles: BTreeMap<u32, (Vec<Vertex>, Vec<u32>)>,
+    faces: u32,
+}
+
+impl Builder<'_> {
+    /// A corner's position (scene units) at block level `l` and its shade word.
+    fn corner(&self, c: i32, r: i32, l: u32) -> ([f64; 3], u32) {
+        ([CELL * c as f64, LIFT * self.lv.height(c, r) + CELL * l as f64, -CELL * r as f64], self.lv.shade(c, r))
+    }
+
+    fn colour(&self, shade: u32) -> [u8; 4] {
+        let s = (shade as f32 / 256.0).clamp(0.0, 63.0);
+        let (i, f) = (s.floor() as usize, s.fract());
+        let (a, b) = (self.curve[i], self.curve[(i + 1).min(63)]);
+        let v = |k: usize| ((a[k] + (b[k] - a[k]) * f) * 255.0).round().clamp(0.0, 255.0) as u8;
+        [v(0), v(1), v(2), 255]
+    }
+
+    /// A quad P0..P3 (the engine's order: UV rows 0..3 of `entry`), split as the engine does: odd parity along
+    /// P0-P2, even along P1-P3.
+    fn quad(&mut self, cell: (i32, i32), p: [([f64; 3], u32); 4], tile: u32, entry: u32) {
+        if tile > 255 {
+            return;
+        }
+        let uv = self.uv[(entry as usize).min(self.uv.len() - 1)];
+        let origin = self.origin;
+        let odd = (cell.0 + cell.1) & 1 == 1;
+        let cols: [[u8; 4]; 4] = std::array::from_fn(|i| self.colour(p[i].1));
+        let (vs, is) = self.tiles.entry(tile).or_default();
+        let base = vs.len() as u32;
+        for i in 0..4 {
+            let q = p[i].0;
+            vs.push(Vertex { pos: [(q[0] - origin[0]) as f32, (q[1] - origin[1]) as f32, (q[2] - origin[2]) as f32], normal: [0.0; 3], uv: uv[i], color: cols[i] });
+        }
+        let tri: [u32; 6] = if odd { [0, 1, 2, 2, 3, 0] } else { [3, 0, 1, 1, 2, 3] };
+        is.extend(tri.iter().map(|&k| base + k));
+        self.faces += 1;
+    }
+
+    fn cell(&mut self, c: i32, r: i32) {
+        let t = self.lv.tile(c, r);
+        let turn = self.lv.turn(c, r);
+        let flat = |b: &Self, l: u32| [b.corner(c, r, l), b.corner(c + 1, r, l), b.corner(c + 1, r + 1, l), b.corner(c, r + 1, l)];
+        if t >= 0 {
+            let q = flat(self, 0);
+            self.quad((c, r), q, t as u32, turn);
+            return;
+        }
+        let rec = self.lv.special(-t);
+        let mask = rd16(rec);
+        if mask & 1 == 0 {
+            let q = flat(self, 0);
+            self.quad((c, r), q, rd16s(rec + 2) as u32, turn);
+        }
+        let sides: [u32; 5] = std::array::from_fn(|k| rd8(self.m.img.link(SIDES) + k as u32));
+        let near = [self.lv.mask(c, r - 1), self.lv.mask(c, r + 1), self.lv.mask(c - 1, r), self.lv.mask(c + 1, r)];
+        for l in 0..16u32 {
+            let bit = 1u32 << l;
+            if bit > mask {
+                break;
+            }
+            if mask & bit == 0 {
+                continue;
+            }
+            let part = self.lv.base + PARTS + 16 * (rd16s(rec + 6 + 2 * l) as u32 & 0xffff);
+            let pb = |k: u32| rd8(part + k);
+            if near[0] & bit == 0 {
+                let q = [self.corner(c + 1, r, l + 1), self.corner(c, r, l + 1), self.corner(c, r, l), self.corner(c + 1, r, l)];
+                self.quad((c, r), q, pb(sides[0]), sides[4] / 8);
+            }
+            if near[1] & bit == 0 {
+                let q = [self.corner(c, r + 1, l + 1), self.corner(c + 1, r + 1, l + 1), self.corner(c + 1, r + 1, l), self.corner(c, r + 1, l)];
+                let e = rd8(self.m.img.link(TOP_TURN) + pb(sides[2] + 6) + sides[4]) / 8;
+                self.quad((c, r), q, pb(sides[2]), e);
+            }
+            if near[2] & bit == 0 {
+                let q = [self.corner(c, r, l + 1), self.corner(c, r + 1, l + 1), self.corner(c, r + 1, l), self.corner(c, r, l)];
+                self.quad((c, r), q, pb(sides[3]), sides[4] / 8);
+            }
+            if near[3] & bit == 0 {
+                let q = [self.corner(c + 1, r + 1, l + 1), self.corner(c + 1, r, l + 1), self.corner(c + 1, r, l), self.corner(c + 1, r + 1, l)];
+                self.quad((c, r), q, pb(sides[1]), sides[4] / 8);
+            }
+            if l == 8 || mask & (bit << 1) == 0 {
+                let q = flat(self, l + 1);
+                let e = rd8(self.m.img.link(TOP_TURN) + turn * 8 + pb(0x0a)) / 8;
+                self.quad((c, r), q, pb(4), e);
+            }
+            if l > 0 && mask & (bit >> 1) == 0 {
+                let q = [self.corner(c, r + 1, l), self.corner(c + 1, r + 1, l), self.corner(c + 1, r, l), self.corner(c, r, l)];
+                let e = 8 + rd8(self.m.img.link(UNDER_TURN) + pb(0x0b) + turn * 8) / 8;
+                self.quad((c, r), q, pb(5), e);
+            }
+        }
+    }
+}
+
+struct Built {
+    scene: SceneData,
+    sky_texture: Option<u32>,
+    /// Material of each tile.
+    mats: Vec<Option<u32>>,
+    curve: [[f32; 3]; 64],
+    uv: Vec<[[f32; 2]; 4]>,
+    summary: String,
+}
+
+fn level_base(m: &Machine) -> Option<u32> {
+    let base = rd(m.img.link(LEVEL));
+    (base > 0x10000 && mem::readable(base + GRID, 12 * (COLS * ROWS) as u32) && mem::readable(base + SPECIALS, PARTS + 16 * 0x1000 - SPECIALS)).then_some(base)
+}
+
+/// The track's identity: the level, its cells' tiles and the tiles' texels (not the heights or shades: some cells
+/// move, lights change the shades).
+fn track_key(m: &Machine) -> Option<u64> {
+    let base = level_base(m)?;
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ base as u64;
+    let mut mix = |v: u32| h = (h ^ v as u64).wrapping_mul(0x0100_0000_01b3);
+    for i in (0..(COLS * ROWS) as u32).step_by(5) {
+        mix(rd16(base + GRID + 12 * i + 4));
+    }
+    let tiles = m.img.link(TILES);
+    for t in 0..256u32 {
+        let p = rd(tiles + 4 * t);
+        if mem::readable(p, 256 * 64) {
+            mix(rd(p + 256 * 17 + 13) ^ rd(p + 256 * 45 + 41));
+        }
+    }
+    Some(h)
+}
+
+/// The track's scene: a texture and a material for each tile, the sky.
+fn build(m: &Machine) -> Option<Built> {
+    let base = level_base(m)?;
+    let started = std::time::Instant::now();
+    let pal = palette();
+    let mut scene = SceneData::default();
+    let tiles = m.img.link(TILES);
+    let mut mats = vec![None; 256];
+    for (t, slot) in mats.iter_mut().enumerate() {
+        let p = rd(tiles + 4 * t as u32);
+        if !mem::readable(p, 256 * 63 + 64) {
+            continue;
+        }
+        let mut px = Vec::with_capacity(64 * 64);
+        for y in 0..64 {
+            px.extend_from_slice(unsafe { mem::slice(p + 256 * y, 64) });
+        }
+        scene.textures.push(TextureData { width: 64, height: 64, format: TexFormat::Indexed8 { palette: pal.clone() }, pixels: px, mipmaps: Mipmaps::None, key: None });
+        *slot = Some(scene.materials.len() as u32);
+        scene.materials.push(Material { wrap: [Wrap::Clamp; 2], ..Material::opaque(scene.textures.len() as u32 - 1) });
+    }
+    let sky = rd(m.img.link(SKY_PIC));
+    let sky_texture = mem::readable(sky, 65536).then(|| {
+        let px = unsafe { mem::slice(sky, 65536) }.to_vec();
+        scene.textures.push(TextureData { width: 256, height: 256, format: TexFormat::Indexed8 { palette: pal.clone() }, pixels: px, mipmaps: Mipmaps::None, key: None });
+        scene.textures.len() as u32 - 1
+    });
+    let curve = shade_curve(m, &pal);
+    let summary = format!(
+        "level {base:#x}: {} tiles, shade curve 40 {:.2} 48 {:.2} 56 {:.2}, sky {}, {} ms",
+        scene.materials.len(),
+        curve[40][1],
+        curve[48][1],
+        curve[56][1],
+        sky_texture.is_some(),
+        started.elapsed().as_millis()
+    );
+    Some(Built { scene, sky_texture, mats, curve, uv: uv_entries(m), summary })
+}
+
+/// The world as the engine has it now: the cells within `radius` of the camera's cell (columns wrap, rows outside
+/// the grid are cell 0, as the engine reads them), one range per tile.
+fn world_mesh(m: &Machine, b: &Built, pos: [u32; 3], radius: i32) -> Option<(FrameMesh, u32)> {
+    let base = level_base(m)?;
+    let (c0, r0) = ((pos[0] >> 8) as i32, (pos[1] >> 8) as i32);
+    let origin = [CELL * c0 as f64, 0.0, -CELL * r0 as f64];
+    let mut w = Builder { m, lv: Level { base }, curve: &b.curve, uv: &b.uv, origin, tiles: BTreeMap::new(), faces: 0 };
+    for r in r0 - radius..=r0 + radius {
+        for c in c0 - radius..=c0 + radius {
+            w.cell(c, r);
+        }
+    }
+    let mut mesh = Mesh::default();
+    for (t, (vs, is)) in w.tiles {
+        let Some(Some(mi)) = b.mats.get(t as usize) else { continue };
+        let off = mesh.vertices.len() as u32;
+        mesh.vertices.extend_from_slice(&vs);
+        let s0 = mesh.indices.len() as u32;
+        mesh.indices.extend(is.iter().map(|&i| i + off));
+        mesh.ranges.push(MeshRange { material: *mi, indices: s0..mesh.indices.len() as u32 });
+    }
+    Some((FrameMesh { origin, mesh }, w.faces))
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// The frames
+
+/// A drawn frame's view, kept at its sky.
+#[derive(Clone, Copy, Debug)]
+struct FrameState {
+    matrix: [i32; 9],
+    pos: [u32; 3],
+    focal: f32,
+    size: (u32, u32),
+    centre: [f32; 2],
+    far: f32,
+    fade: f32,
+    /// The sky: texel at the view's top left, its change per pixel along x, along y; None: no sky (fog colour).
+    sky: Option<[f32; 6]>,
+}
+
+#[derive(Default)]
+struct Native {
+    built: Option<(u64, Built)>,
+    uploaded: Option<u64>,
+    failed: bool,
+    pal_hash: u64,
+    pal_same: u32,
+    /// The frame drawn since the last shown picture, and the last one.
+    pending: Option<(FrameState, FrameMesh)>,
+    last: Option<(FrameState, FrameMesh)>,
+    drawing: bool,
+    /// Uses of each index in the race's pictures before the native view starts; the key chosen.
+    seen: Vec<u64>,
+    key: Option<u8>,
+    frames: u64,
+    shown: u64,
+}
+
+static NATIVE: Mutex<Option<Native>> = Mutex::new(None);
+
+fn with_native<R>(f: impl FnOnce(&mut Native) -> R) -> R {
+    let mut g = NATIVE.lock().unwrap();
+    f(g.get_or_insert_with(Native::default))
+}
+
+fn palette_hash() -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for c in crate::vga::palette().iter().flatten() {
+        h = (h ^ *c as u64).wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+/// The frame's view as the engine has it at its sky (`26c6b`; `pitch`: the pitch angle, in eax there).
+fn frame_state(m: &Machine, pitch: u32) -> FrameState {
+    let l = |a: u32| m.img.link(a);
+    let (w, h) = (rd(l(WIDTH)), rd(l(HEIGHT)));
+    let matrix: [i32; 9] = std::array::from_fn(|k| rd(l(MATRIX) + 4 * k as u32) as i32);
+    let pos = [rd16(l(CAM)), rd16(l(CAM) + 2), rd16(l(CAM) + 4)];
+    let (cx, cy) = match (rd(l(CENTRE)) as i32, rd(l(CENTRE) + 4) as i32) {
+        (x, y) if x > 0 && y > 0 => (x, y),
+        _ => (w as i32 / 2, h as i32 / 2),
+    };
+    let far = match rd(l(FAR)) as i32 {
+        f if f > 0 => f,
+        _ => (rd(l(VIEW_CELLS)) as i32).max(1) << 11,
+    };
+    let fade = match rd(l(FADE)) as i32 {
+        f if f > 0 && f < far => f,
+        _ => far * 3 / 4,
+    };
+    // 224c0: the sky picture through an affine map (16.16 texels), rolled with the view
+    let sky = (rd(l(SKY_ON)) != 0 && w > 0).then(|| {
+        let wi = w as i32;
+        let roll = rd(l(ROLL)) & 0x7ff;
+        let a = rd(l(SIN) + 4 * roll) as i32;
+        let b = rd(l(COS) + 4 * roll) as i32;
+        let s508 = b.wrapping_shl(8) / wi;
+        let s50c = a.wrapping_shl(8) / wi;
+        let p = (rd(l(SIN) + 4 * (pitch & 0x7ff)) as i32) >> 10;
+        let x0 = (a.wrapping_mul(p).wrapping_neg() >> 16) + cx;
+        let y0 = cy - (b.wrapping_mul(p) >> 16);
+        let yaw = rd(l(YAW)) as i32;
+        let u0 = yaw.wrapping_shl(14).wrapping_sub(s508.wrapping_mul(x0).wrapping_sub(s50c.wrapping_mul(y0)));
+        let v0 = x0.wrapping_mul(s50c).wrapping_add(y0.wrapping_mul(s508)).wrapping_neg();
+        let k = 1.0 / 65536.0;
+        [u0 as f32 * k, v0 as f32 * k, s508 as f32 * k, s50c as f32 * k, -s50c as f32 * k, s508 as f32 * k]
+    });
+    FrameState {
+        matrix,
+        pos,
+        focal: rd(l(FOCAL)) as i32 as f32,
+        size: (w, h),
+        centre: [cx as f32, cy as f32],
+        far: far as f32,
+        fade: fade as f32,
+        sky,
+    }
+}
+
+/// The sky's test in `26b40`: decide whether this frame's world is native, keep its view; under the native view
+/// the view is filled with the key instead of the sky (only what the game draws over it then covers the native
+/// picture). The scene of a new track is built once its palette has settled (races start with a fade).
+fn sky(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
+    let key = track_key(m);
+    let ph = palette_hash();
+    let need = with_native(|n| {
+        n.frames += 1;
+        if ph == n.pal_hash {
+            n.pal_same += 1;
+        } else {
+            (n.pal_hash, n.pal_same) = (ph, 0);
+        }
+        key.is_some() && !n.failed && n.built.as_ref().map(|b| b.0) != key && n.pal_same >= 15
+    });
+    if need {
+        if let Some(b) = build(m) {
+            crate::info!("hio native: scene: {}", b.summary);
+            with_native(|n| n.built = key.map(|k| (k, b)));
+        }
+    }
+    let st = frame_state(m, f.eax);
+    let radius = (rd(m.img.link(VIEW_CELLS)) as i32).clamp(1, 96) + MARGIN;
+    let mm: &Machine = m;
+    let native = with_native(|n| {
+        let built = key.is_some() && n.built.as_ref().map(|b| b.0) == key;
+        let ready = built && if fake() || skip() { true } else { n.uploaded == key && n.key.is_some() };
+        if ready && skip() {
+            n.key = Some(SKIP_KEY);
+        }
+        n.drawing = ready && !fake();
+        if ready {
+            let world = n.built.as_ref().and_then(|b| world_mesh(mm, &b.1, st.pos, radius));
+            if let Some((mesh, faces)) = world {
+                if n.frames % 300 == 0 {
+                    crate::debug!("hio native: frame {}: {faces} faces, {} vertices around {:?}", n.frames, mesh.mesh.vertices.len(), st.pos);
+                }
+                n.pending = Some((st, mesh.clone()));
+                n.last = Some((st, mesh));
+            }
+        }
+        n.drawing.then(|| n.key.unwrap())
+    });
+    let Some(k) = native else { return HookResult::Resume(tramp) };
+    let l = |a: u32| m.img.link(a);
+    let (buf, pitch, w, h) = (rd(l(BUF)), rd(l(PITCH)), rd(l(WIDTH)), rd(l(HEIGHT)));
+    if w > 0 && h > 0 && pitch >= w && mem::readable(buf, pitch * (h - 1) + w) {
+        for y in 0..h {
+            unsafe { mem::slice_mut(buf + pitch * y, w) }.fill(k);
+        }
+    }
+    HookResult::Resume(m.img.link(SKY_DONE))
+}
+
+/// A cell's ground and blocks: none under the native view (its objects were collected just before).
+fn cell(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
+    if with_native(|n| n.drawing) { HookResult::Resume(m.img.link(CELL_NEXT)) } else { HookResult::Resume(tramp) }
+}
+
+fn rgb(pal: &[[u8; 3]; 256], i: u8) -> u32 {
+    let e = |v: u8| ((v as u32 & 63) << 2) | ((v as u32 & 63) >> 4);
+    let d = pal[i as usize];
+    (e(d[0]) << 16) | (e(d[1]) << 8) | e(d[2])
+}
+
+/// The native view of a frame: the engine's camera, projection, fog and sky, the world around it.
+fn frame_data(fs: &FrameState, world: FrameMesh, sky_tex: Option<u32>, dac: &[[u8; 3]; 256]) -> FrameData {
+    let q = 1.0 / 16384.0;
+    let mm = fs.matrix.map(|v| v as f32 * q);
+    let rot = [mm[0], mm[1], mm[2], -mm[3], -mm[4], -mm[5], mm[6], mm[7], mm[8]];
+    let pos = [LIFT * fs.pos[0] as f64, LIFT * fs.pos[2] as f64, -LIFT * fs.pos[1] as f64];
+    let fog_rgb = rgb(dac, 255);
+    let proj = Projection { center: fs.centre, scale: [fs.focal, fs.focal], near: 64.0, far: fs.far + 1024.0 };
+    let (w, h) = (fs.size.0 as f32, fs.size.1 as f32);
+    let sky = match (fs.sky, sky_tex) {
+        (Some(s), Some(t)) => Some(Sky { texture: t, s: [s[0], 0.0], t: [s[1], 0.0], horizon: h, ground: None, axes: Some([[s[2], s[3]], [s[4], s[5]]]) }),
+        _ => None,
+    };
+    let c = [(fog_rgb >> 16) as u8, (fog_rgb >> 8) as u8, fog_rgb as u8, 255];
+    let view = View {
+        camera: Camera { pos, rot, proj },
+        viewport: [0.0, 0.0, w, h],
+        mirror: false,
+        clear: Some(c),
+        fog: Some(Fog::linear(fog_rgb, fs.fade, fs.far)),
+        sky,
+    };
+    FrameData { views: vec![view], meshes: vec![world], ..Default::default() }
+}
+
+/// At every shown picture (`vga::frame`): upload a new scene, choose the key, draw the native view of the frame
+/// the picture shows (or the last, when a picture without a new world still shows the key).
+fn underlay(b: &mut dyn crate::glide::Backend, size: (u32, u32), pixels: &mut [u8]) -> Option<u8> {
+    let mut g = NATIVE.lock().unwrap();
+    let n = g.get_or_insert_with(Native::default);
+    n.shown += 1;
+    let pending = n.pending.take();
+    if n.key.is_none() {
+        // the race's own pictures (a world was drawn for them) before the native view
+        if pending.is_some() {
+            n.seen.resize(256, 0);
+            for &i in pixels.iter() {
+                n.seen[i as usize] += 1;
+            }
+        }
+    }
+    if let Some((key, built)) = &n.built {
+        if n.uploaded != Some(*key) && !n.failed {
+            match b.native_scene(&built.scene) {
+                Ok(()) => {
+                    n.uploaded = Some(*key);
+                    if n.key.is_none() {
+                        n.seen.resize(256, 0);
+                        let k = (1..255usize).min_by_key(|&i| n.seen[i]).unwrap();
+                        n.key = Some(k as u8);
+                        crate::info!("hio native: key index {k} (seen {} times before)", n.seen[k]);
+                    }
+                }
+                Err(e) => {
+                    crate::warn!("hio native: the renderer refused the scene: {e}");
+                    n.failed = true;
+                }
+            }
+        }
+    }
+    let k = n.key?;
+    let (fs, world) = match pending.filter(|_| n.uploaded.is_some()) {
+        Some(p) => p,
+        None if n.uploaded.is_some() && pixels.iter().any(|&i| i == k) => n.last.clone()?,
+        None => return None,
+    };
+    if fs.size != size {
+        return None;
+    }
+    let sky_tex = n.built.as_ref().and_then(|b| b.1.sky_texture);
+    let fd = frame_data(&fs, world, sky_tex, &crate::vga::palette());
+    if let Err(e) = b.native_frame(&fd).and_then(|_| b.native_view(&fd, 0).map(|_| ())) {
+        crate::warn!("hio native: {e}");
+        return None;
+    }
+    if n.shown % 600 == 1 {
+        crate::debug!("hio native: picture {}: camera {:?}, focal {}, fog {}..{}", n.shown, fs.pos, fs.focal, fs.fade, fs.far);
+    }
+    Some(k)
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Diagnostics: CPU pictures beside the game's
+
+/// At every shown picture (from the profile's present): `SR_HIO_CPU=DIR,FRAME,...` writes the game's picture and
+/// the scene drawn on the CPU with the frame's view (`fake` mode: the game draws its own world).
+pub fn present(_m: &Machine) {
+    static SPEC: std::sync::OnceLock<Option<(std::path::PathBuf, Vec<u64>)>> = std::sync::OnceLock::new();
+    let Some((dir, frames)) = SPEC.get_or_init(|| {
+        let v = std::env::var("SR_HIO_CPU").ok()?;
+        let mut it = v.split(',');
+        let dir = std::path::PathBuf::from(it.next()?);
+        Some((dir, it.filter_map(|f| f.trim().parse().ok()).collect()))
+    }) else {
+        return;
+    };
+    if mode().is_none() || !fake() {
+        return;
+    }
+    let mut g = NATIVE.lock().unwrap();
+    let n = g.get_or_insert_with(Native::default);
+    n.shown += 1;
+    let Some((fs, world)) = n.pending.take() else { return };
+    let Some((_, built)) = &n.built else { return };
+    if !frames.contains(&n.shown) {
+        return;
+    }
+    let Some((w, h, px)) = crate::vga::picture() else { return };
+    let dac = crate::vga::palette();
+    let e = |v: u8| ((v as u32 & 63) << 2 | (v as u32 & 63) >> 4) as u8;
+    let mut game = format!("P6\n{w} {h}\n255\n").into_bytes();
+    for &i in &px {
+        game.extend(dac[i as usize].map(e));
+    }
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write(dir.join(format!("game{}.ppm", n.shown)), &game);
+    let fd = frame_data(&fs, world, built.sky_texture, &dac);
+    let rgbs = cpu_render(&built.scene, &fd.meshes, &fd.views[0], w as usize, h as usize);
+    let mut out = format!("P6\n{w} {h}\n255\n").into_bytes();
+    for c in rgbs {
+        out.extend([(c >> 16) as u8, (c >> 8) as u8, c as u8]);
+    }
+    let _ = std::fs::write(dir.join(format!("cpu{}.ppm", n.shown)), &out);
+    crate::info!("hio native: pictures of frame {} written (camera {:?}, matrix {:?}, focal {})", n.shown, fs.pos, fs.matrix, fs.focal);
+}
+
+fn texel(t: &TextureData, s: f32, u: f32) -> u32 {
+    let (w, h) = (t.width as i64, t.height as i64);
+    let x = ((s * w as f32).floor() as i64).rem_euclid(w) as usize;
+    let y = ((u * h as f32).floor() as i64).rem_euclid(h) as usize;
+    let i = t.pixels[y * w as usize + x];
+    match &t.format {
+        TexFormat::Indexed8 { palette } => palette[i as usize],
+        _ => 0xff00ff,
+    }
+}
+
+type CpuVertex = ([f64; 3], [f32; 2], [f64; 3]);
+
+/// A triangle (view space) cut at depth `near`: none, one or two triangles.
+fn clip_near(t: &[CpuVertex; 3], near: f64) -> Vec<[CpuVertex; 3]> {
+    let mut poly: Vec<CpuVertex> = Vec::with_capacity(4);
+    for i in 0..3 {
+        let (a, b) = (t[i], t[(i + 1) % 3]);
+        let (ina, inb) = (a.0[2] >= near, b.0[2] >= near);
+        if ina {
+            poly.push(a);
+        }
+        if ina != inb {
+            let f = (near - a.0[2]) / (b.0[2] - a.0[2]);
+            let l = |x: f64, y: f64| x + (y - x) * f;
+            poly.push((
+                std::array::from_fn(|k| l(a.0[k], b.0[k])),
+                [l(a.1[0] as f64, b.1[0] as f64) as f32, l(a.1[1] as f64, b.1[1] as f64) as f32],
+                std::array::from_fn(|k| l(a.2[k], b.2[k])),
+            ));
+        }
+    }
+    (1..poly.len().saturating_sub(1)).map(|i| [poly[0], poly[i], poly[i + 1]]).collect()
+}
+
+/// The view drawn on the CPU (sky, depth-tested textured triangles with their vertex colours, fog), 0xRRGGBB.
+fn cpu_render(sc: &SceneData, meshes: &[FrameMesh], v: &View, w: usize, h: usize) -> Vec<u32> {
+    let cam = &v.camera;
+    let mut out = vec![v.clear.map_or(0, |c| (c[0] as u32) << 16 | (c[1] as u32) << 8 | c[2] as u32); w * h];
+    if let Some(sky) = v.sky {
+        if let (Some([ax, ay]), Some(t)) = (sky.axes, sc.textures.get(sky.texture as usize)) {
+            for y in 0..h {
+                for x in 0..w {
+                    let s = sky.s[0] + ax[0] * x as f32 + ay[0] * y as f32;
+                    let u = sky.t[0] + ax[1] * x as f32 + ay[1] * y as f32;
+                    out[y * w + x] = texel(t, s / 256.0, u / 256.0);
+                }
+            }
+        }
+    }
+    let fog = v.fog;
+    let mut zb = vec![f32::INFINITY; w * h];
+    let r = &cam.rot;
+    let to_view = |p: [f64; 3]| {
+        let d = [p[0] - cam.pos[0], p[1] - cam.pos[1], p[2] - cam.pos[2]];
+        [0, 1, 2].map(|k| r[k * 3] as f64 * d[0] + r[k * 3 + 1] as f64 * d[1] + r[k * 3 + 2] as f64 * d[2])
+    };
+    for fm in meshes {
+        let mesh = &fm.mesh;
+        for range in &mesh.ranges {
+            let Some(tex) = sc.materials.get(range.material as usize).and_then(|m| m.texture).and_then(|t| sc.textures.get(t as usize)) else { continue };
+            let idx = &mesh.indices[range.indices.start as usize..range.indices.end as usize];
+            for t in idx.chunks_exact(3) {
+                let vs = [t[0], t[1], t[2]].map(|i| {
+                    let vx = &mesh.vertices[i as usize];
+                    let p = [fm.origin[0] + vx.pos[0] as f64, fm.origin[1] + vx.pos[1] as f64, fm.origin[2] + vx.pos[2] as f64];
+                    (to_view(p), vx.uv, [0, 1, 2].map(|k| vx.color[k] as f64 / 255.0))
+                });
+                let near = cam.proj.near as f64;
+                if vs.iter().all(|(e, _, _)| e[2] < near || e[2] > cam.proj.far as f64) {
+                    continue;
+                }
+                for vs in clip_near(&vs, near) {
+                let sp = vs.map(|(e, uv, c)| {
+                    let iz = 1.0 / e[2];
+                    (cam.proj.center[0] as f64 + cam.proj.scale[0] as f64 * e[0] * iz, cam.proj.center[1] as f64 + cam.proj.scale[1] as f64 * e[1] * iz, iz, uv[0] as f64 * iz, uv[1] as f64 * iz, c.map(|v| v * iz))
+                });
+                let area = (sp[1].0 - sp[0].0) * (sp[2].1 - sp[0].1) - (sp[2].0 - sp[0].0) * (sp[1].1 - sp[0].1);
+                if area.abs() < 1e-9 {
+                    continue;
+                }
+                let x0 = sp.iter().map(|p| p.0).fold(f64::MAX, f64::min).floor().max(0.0);
+                let x1 = sp.iter().map(|p| p.0).fold(f64::MIN, f64::max).ceil().min(w as f64 - 1.0);
+                let y0 = sp.iter().map(|p| p.1).fold(f64::MAX, f64::min).floor().max(0.0);
+                let y1 = sp.iter().map(|p| p.1).fold(f64::MIN, f64::max).ceil().min(h as f64 - 1.0);
+                if x1 < x0 || y1 < y0 {
+                    continue;
+                }
+                for y in y0 as usize..=y1 as usize {
+                    for x in x0 as usize..=x1 as usize {
+                        let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
+                        let b0 = ((sp[1].0 - px) * (sp[2].1 - py) - (sp[2].0 - px) * (sp[1].1 - py)) / area;
+                        let b1 = ((sp[2].0 - px) * (sp[0].1 - py) - (sp[0].0 - px) * (sp[2].1 - py)) / area;
+                        let b2 = 1.0 - b0 - b1;
+                        if b0 < 0.0 || b1 < 0.0 || b2 < 0.0 {
+                            continue;
+                        }
+                        let iz = b0 * sp[0].2 + b1 * sp[1].2 + b2 * sp[2].2;
+                        let z = (1.0 / iz) as f32;
+                        if z >= zb[y * w + x] {
+                            continue;
+                        }
+                        zb[y * w + x] = z;
+                        let s = (b0 * sp[0].3 + b1 * sp[1].3 + b2 * sp[2].3) / iz;
+                        let u = (b0 * sp[0].4 + b1 * sp[1].4 + b2 * sp[2].4) / iz;
+                        let k: [f32; 3] = std::array::from_fn(|i| ((b0 * sp[0].5[i] + b1 * sp[1].5[i] + b2 * sp[2].5[i]) / iz) as f32);
+                        let c = texel(tex, s.clamp(0.0, 0.9999) as f32, u.clamp(0.0, 0.9999) as f32);
+                        let t = [(c >> 16) & 255, (c >> 8) & 255, c & 255];
+                        let mut ch: [f32; 3] = std::array::from_fn(|i| t[i] as f32 * k[i]);
+                        if let Some(f) = fog {
+                            let wi = (0..64).find(|&i| Fog::index_to_w(i) >= z).unwrap_or(63);
+                            let a = f.table[wi] as f32 / 255.0;
+                            let fc = [(f.color >> 16) & 255, (f.color >> 8) & 255, f.color & 255];
+                            for i in 0..3 {
+                                ch[i] += (fc[i] as f32 - ch[i]) * a;
+                            }
+                        }
+                        out[y * w + x] = (ch[0] as u32) << 16 | (ch[1] as u32) << 8 | ch[2] as u32;
+                    }
+                }
+                }
+            }
+        }
+    }
+    out
+}

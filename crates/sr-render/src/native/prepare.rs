@@ -641,6 +641,9 @@ pub struct SkyQuads {
     /// `[x0, y0, x1, y1]`; `None` without a ground colour or with the horizon at or below
     /// the bottom.
     pub ground: Option<[f32; 4]>,
+    /// The sky quad's texels at its corners (x1, y0) and (x0, y1) (`[s, t, s, t]`): the
+    /// mapping is affine over the quad (`Sky::axes`); for the plain sky `[s1, t0, s0, t1]`.
+    pub corners: [f32; 4],
 }
 
 pub fn sky_quads(sky: &Sky, vp: [f32; 4], nominal: [f32; 4]) -> SkyQuads {
@@ -648,9 +651,21 @@ pub fn sky_quads(sky: &Sky, vp: [f32; 4], nominal: [f32; 4]) -> SkyQuads {
     let s_at = |x: f32| sky.s[0] + (sky.s[1] - sky.s[0]) * (x - nominal[0]) / w;
     let top = vp[1];
     let bottom = vp[3];
-    let quad = (sky.horizon > top).then(|| ([vp[0], top, vp[2], sky.horizon], [s_at(vp[0]), sky.t[0], s_at(vp[2]), sky.t[1]]));
     let ground = (sky.ground.is_some() && sky.horizon < bottom).then(|| [vp[0], sky.horizon.max(top), vp[2], bottom]);
-    SkyQuads { sky: quad, ground }
+    if let Some([ax, ay]) = sky.axes {
+        // texel at (x, y): the one at the nominal top left plus the axes' steps
+        let at = |x: f32, y: f32| [sky.s[0] + ax[0] * (x - nominal[0]) + ay[0] * (y - nominal[1]), sky.t[0] + ax[1] * (x - nominal[0]) + ay[1] * (y - nominal[1])];
+        let y1 = sky.horizon.min(bottom);
+        let quad = (y1 > top).then(|| {
+            let (a, d) = (at(vp[0], top), at(vp[2], y1));
+            ([vp[0], top, vp[2], y1], [a[0], a[1], d[0], d[1]])
+        });
+        let (b, c) = (at(vp[2], top), at(vp[0], y1));
+        return SkyQuads { sky: quad, ground, corners: [b[0], b[1], c[0], c[1]] };
+    }
+    let quad = (sky.horizon > top).then(|| ([vp[0], top, vp[2], sky.horizon], [s_at(vp[0]), sky.t[0], s_at(vp[2]), sky.t[1]]));
+    let corners = quad.map_or([0.0; 4], |(_, st)| [st[2], st[1], st[0], st[3]]);
+    SkyQuads { sky: quad, ground, corners }
 }
 
 /// The sphere (view space) touches the frustum.
@@ -723,7 +738,7 @@ mod tests {
         assert_eq!(full_chain(256, 256), 9);
         assert_eq!(full_chain(256, 64), 9);
         assert_eq!(full_chain(1, 1), 1);
-        let t = TextureData { width: 8, height: 2, format: TexFormat::Intensity8, pixels: vec![128; 16], mipmaps: Mipmaps::Generate };
+        let t = TextureData { width: 8, height: 2, format: TexFormat::Intensity8, pixels: vec![128; 16], mipmaps: Mipmaps::Generate, key: None };
         let levels = texture_levels(&t, None);
         let sizes: Vec<(u32, u32)> = levels.iter().map(|l| (l.0, l.1)).collect();
         assert_eq!(sizes, vec![(8, 2), (4, 1), (2, 1), (1, 1)]);
@@ -912,7 +927,7 @@ mod tests {
 
     #[test]
     fn frames_of_other_sizes_are_resampled() {
-        let t = TextureData { width: 2, height: 1, format: TexFormat::Intensity8, pixels: vec![10, 200], mipmaps: Mipmaps::None };
+        let t = TextureData { width: 2, height: 1, format: TexFormat::Intensity8, pixels: vec![10, 200], mipmaps: Mipmaps::None, key: None };
         let l = texture_levels_as(&t, None, 4, 2, 3);
         assert_eq!(l.iter().map(|l| (l.0, l.1)).collect::<Vec<_>>(), vec![(4, 2), (2, 1), (1, 1)]);
         let grey = |c: u32| c & 0xff;
@@ -924,7 +939,7 @@ mod tests {
 
     #[test]
     fn sky_quads_extend_s_over_wide_views() {
-        let sky = Sky { texture: 0, s: [100.0, 259.0], t: [20.0, 255.0], horizon: 200.0, ground: Some(0x405040) };
+        let sky = Sky { texture: 0, s: [100.0, 259.0], t: [20.0, 255.0], horizon: 200.0, ground: Some(0x405040), axes: None };
         let q = sky_quads(&sky, [0.0, 0.0, 640.0, 480.0], [0.0, 0.0, 640.0, 480.0]);
         assert_eq!(q.sky, Some(([0.0, 0.0, 640.0, 200.0], [100.0, 20.0, 259.0, 255.0])));
         assert_eq!(q.ground, Some([0.0, 200.0, 640.0, 480.0]));
@@ -941,6 +956,11 @@ mod tests {
         assert!(q.sky.is_none() && q.ground == Some([0.0, 0.0, 640.0, 480.0]));
         let q = sky_quads(&Sky { horizon: 500.0, ground: None, ..sky }, [0.0, 0.0, 640.0, 480.0], [0.0, 0.0, 640.0, 480.0]);
         assert!(q.sky.is_some() && q.ground.is_none());
+        // affine (rolled): texels along both axes, the quad down to the horizon
+        let r = Sky { s: [10.0, 0.0], t: [20.0, 0.0], horizon: 480.0, ground: None, axes: Some([[0.5, 0.25], [-0.25, 0.5]]), ..sky };
+        let q = sky_quads(&r, [0.0, 0.0, 640.0, 480.0], [0.0, 0.0, 640.0, 480.0]);
+        assert_eq!(q.sky, Some(([0.0, 0.0, 640.0, 480.0], [10.0, 20.0, 10.0 + 320.0 - 120.0, 20.0 + 160.0 + 240.0])));
+        assert_eq!(q.corners, [10.0 + 320.0, 20.0 + 160.0, 10.0 - 120.0, 20.0 + 240.0]);
     }
 
     #[test]
