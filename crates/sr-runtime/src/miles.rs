@@ -24,10 +24,10 @@ const SMP_PLAYING: u32 = 4;
 
 /// The drivers that load (DOSBox's Sound Blaster 16): `SR_MDI` names another FM driver (`OPL3.MDI`, `ADLIB.MDI`).
 const DIG_DRIVER: &str = "SB16.DIG";
-const MDI_DRIVER: &str = "SBPRO2.MDI";
+pub(crate) const MDI_DRIVER: &str = "SBPRO2.MDI";
 
 /// AIL's preferences as this game leaves them (its defaults in the exe's table).
-const PREFS: sr_miles::Prefs = sr_miles::Prefs {
+pub(crate) const PREFS: sr_miles::Prefs = sr_miles::Prefs {
     service_rate: 120,
     sequences: 8,
     default_volume: 127,
@@ -171,12 +171,12 @@ fn arg_name(addr: u32) -> String {
     String::from_utf8_lossy(&unsafe { mem::cstr(addr, 260) }).to_string()
 }
 
-fn base_name(path: &str) -> String {
+pub(crate) fn base_name(path: &str) -> String {
     path.rsplit(['\\', '/', ':']).next().unwrap_or(path).to_ascii_uppercase()
 }
 
 /// A file of the game, by a DOS path (relative to its current directory).
-fn read_game_file(m: &Machine, path: &str) -> Option<Vec<u8>> {
+pub(crate) fn read_game_file(m: &Machine, path: &str) -> Option<Vec<u8>> {
     match m.vfs.lookup(&m.vfs.absolute(path.as_bytes()))? {
         crate::vfs::Node::HostFile(p) => std::fs::read(p).ok(),
         _ => None,
@@ -356,7 +356,7 @@ fn gain_env(name: &str, default: f32) -> f32 {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
 }
 
-fn sfx_gain() -> f32 {
+pub(crate) fn sfx_gain() -> f32 {
     static G: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *G.get_or_init(|| gain_env("SR_SFX_GAIN", SFX_GAIN))
 }
@@ -368,6 +368,59 @@ fn gains(smp: &Sample) -> (f32, f32) {
     let pan = smp.pan.clamp(0, 127);
     let side = |x: i32| ((2 * x) as f32 / 128.0).min(1.0);
     (v * side(127 - pan), v * side(pan))
+}
+
+pub(crate) fn music_gain() -> f32 {
+    gain_env("SR_MUSIC_GAIN", MUSIC_GAIN)
+}
+
+/// The FM driver that loads (`SR_MDI` names another).
+pub(crate) fn mdi_driver() -> String {
+    std::env::var("SR_MDI").map(|v| v.to_ascii_uppercase()).unwrap_or_else(|_| MDI_DRIVER.to_string())
+}
+
+/// The timbre files of the FM drivers beside `prefix` (`SAMPLE.OPL`, `SAMPLE.AD`).
+pub(crate) fn gtl_files(m: &Machine, prefix: &str) -> sr_miles::mdi::Files {
+    let mut files = Vec::new();
+    for ext in [".OPL", ".AD"] {
+        let path = format!("{prefix}{ext}");
+        if let Some(d) = read_game_file(m, &path) {
+            files.push((base_name(&path), d));
+        }
+    }
+    files
+}
+
+/// A PCM `.WAV` file: (samples -1..1, channels, rate).
+pub(crate) fn wav(file: &[u8]) -> Option<(Vec<f32>, u32, u32)> {
+    if file.len() < 12 || &file[0..4] != b"RIFF" || &file[8..12] != b"WAVE" {
+        return None;
+    }
+    let (mut fmt, mut data) = (None, None);
+    let mut p = 12usize;
+    while p + 8 <= file.len() {
+        let len = u32::from_le_bytes(file[p + 4..p + 8].try_into().unwrap()) as usize;
+        let body = &file[p + 8..(p + 8 + len).min(file.len())];
+        match &file[p..p + 4] {
+            b"fmt " if body.len() >= 16 => {
+                let tag = u16::from_le_bytes([body[0], body[1]]);
+                let ch = u16::from_le_bytes([body[2], body[3]]) as u32;
+                let rate = u32::from_le_bytes(body[4..8].try_into().unwrap());
+                let bits = u16::from_le_bytes([body[14], body[15]]) as u32;
+                fmt = (tag == 1).then_some((ch.max(1), rate, bits));
+            }
+            b"data" => data = Some(body),
+            _ => {}
+        }
+        p += 8 + len + (len & 1);
+    }
+    let ((channels, rate, bits), bytes) = (fmt?, data?);
+    let samples = if bits == 16 {
+        bytes.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0).collect()
+    } else {
+        bytes.iter().map(|&b| (b as f32 - 128.0) / 128.0).collect()
+    };
+    Some((samples, channels, rate))
 }
 
 fn update_voice(a: &Option<sr_audio::Audio>, smp: &Sample) {
@@ -501,7 +554,7 @@ fn active_sample_count(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult
 
 // ---- music ----
 
-struct MusicStream(Arc<Mutex<sr_miles::Music>>);
+pub(crate) struct MusicStream(pub(crate) Arc<Mutex<sr_miles::Music>>);
 
 impl sr_audio::Stream for MusicStream {
     fn read(&mut self, out: &mut [f32]) -> usize {
@@ -525,7 +578,7 @@ fn set_gtl_prefix(_: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
 fn install_mdi(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
     let given = arg_name(f.stack(1));
     let name = base_name(&given);
-    let want = std::env::var("SR_MDI").map(|v| v.to_ascii_uppercase()).unwrap_or_else(|_| MDI_DRIVER.to_string());
+    let want = mdi_driver();
     if name != want {
         crate::debug!("AIL_install_MDI_driver_file({given}): not loaded");
         return ret(f, 0);
@@ -539,13 +592,7 @@ fn install_mdi(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
         return ret(f, 0);
     };
     let prefix = with(|s| s.gtl_prefix.clone());
-    let mut files = Vec::new();
-    for ext in [".OPL", ".AD"] {
-        let path = format!("{prefix}{ext}");
-        if let Some(d) = read_game_file(m, &path) {
-            files.push((base_name(&path), d));
-        }
-    }
+    let files = gtl_files(m, &prefix);
     let t = std::time::Instant::now();
     let mut music = match sr_miles::Music::new(&image, files, sr_audio::RATE, PREFS) {
         Ok(mu) => mu,
@@ -555,7 +602,7 @@ fn install_mdi(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
         }
     };
     music.drv.on_trigger = Some(trigger);
-    music.gain = gain_env("SR_MUSIC_GAIN", MUSIC_GAIN);
+    music.gain = music_gain();
     crate::info!(
         "AIL_install_MDI_driver_file({given}): \"{}\", timbres SAMPLE{} ({:.1} ms)",
         music.drv.mdi.name,

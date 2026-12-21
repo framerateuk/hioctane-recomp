@@ -12,7 +12,8 @@
 //! * the keyboard: the game's own int 9 handler (`4e660`), delivered by the scheduler as for Rally;
 //! * sound: Miles AIL's functions replaced (`crate::miles`): samples on the mixer, the XMIDI music through the
 //!   game's FM driver in an interpreter. The launcher removes `C:\HIOCTANE.CD\SOUND\DIG.INI` and `MDI.INI` so
-//!   the game looks for its drivers as on DOS (`SR_MILES=0`: silent, both INIs say `None`).
+//!   the game looks for its drivers as on DOS (`SR_MILES=0`: silent, both INIs say `None`);
+//! * the intro film (`exec\intro.exe`, run through `system()`): played natively (`hioctane_intro`).
 
 use crate::Machine;
 use crate::cpu::HookFrame;
@@ -50,10 +51,10 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
     m.install_hook("clock start (tick function on the scheduler)", 0x4e510, &start, clock_start)?;
     m.install_hook("clock stop", 0x4e5f0, &stop, clock_stop)?;
 
-    // Watcom's `system()`, called only to run `exec\intro.exe` (the intro FLC, a program of its own; `-s` without
-    // sound): no child programs here (its spawn path probes DOS memory with int 21h 48h for a selector). It
-    // fails at once, as with no COMMAND.COM. `push ebx / push ebp / mov ebp, esp / sub esp, 8`
-    m.install_hook("system() (the intro program)", 0x65016, &[0x53, 0x55, 0x89, 0xe5, 0x83, 0xec, 0x08], no_child_program)?;
+    // Watcom's `system()`, called only to run `exec\intro.exe` (the intro film, a program of its own; `-s` without
+    // sound): played natively instead (`hioctane_intro`). There are no child programs here (the spawn path probes
+    // DOS memory with int 21h 48h for a selector). `push ebx / push ebp / mov ebp, esp / sub esp, 8`
+    m.install_hook("system() (the intro program)", 0x65016, &[0x53, 0x55, 0x89, 0xe5, 0x83, 0xec, 0x08], system)?;
 
     // Bullfrog's memory manager takes all memory at start-up: malloc(16 MB) until it fails, then 4 KB less per try
     // down to 4 KB (thousands of tries). Each one that Watcom's heap cannot serve asks DPMI for a block (int 31h
@@ -214,12 +215,17 @@ fn gameport_timing(m: &mut Machine, f: &mut HookFrame, done: u32) -> HookResult 
     HookResult::Resume(m.img.link(done))
 }
 
-/// `system(command)`: -1, the command could not be run.
-fn no_child_program(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
-    let command = unsafe { crate::mem::cstr(f.stack(1), 128) };
-    crate::info!("system(\"{}\"): not run (no child programs)", String::from_utf8_lossy(&command));
-    let _ = m;
-    f.eax = u32::MAX;
+/// `system(command)`: the intro program played natively (0, its exit code); anything else, or no film: -1, the
+/// command could not be run.
+fn system(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
+    let command = String::from_utf8_lossy(&unsafe { crate::mem::cstr(f.stack(1), 128) }).to_string();
+    let program = command.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+    f.eax = if program.ends_with("intro.exe") && super::hioctane_intro::play(m, &command) {
+        0
+    } else {
+        crate::info!("system(\"{command}\"): not run (no child programs)");
+        u32::MAX
+    };
     HookResult::Return(0)
 }
 

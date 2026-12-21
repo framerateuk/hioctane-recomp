@@ -91,6 +91,11 @@ pub fn push_scancode(sc: u8) {
     shared().lock().unwrap().scancodes.push_back(sc);
 }
 
+/// Take the scancodes waiting for IRQ1 (the runtime reads the keyboard itself: Hi-Octane's intro).
+pub fn take_scancodes() -> Vec<u8> {
+    shared().lock().unwrap().scancodes.drain(..).collect()
+}
+
 /// Base rate of the HMI timer: the PIT reload HMI programs for a 100 Hz event.
 pub const HMI_BASE_HZ: f64 = 1_193_182.0 / 11_931.0;
 

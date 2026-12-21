@@ -157,4 +157,6 @@ The code is released under the **GNU General Public License v3.0** ([LICENSE](LI
   the FM chip under Hi-Octane's music.
 - The **swfans** [Syndicate Wars port](https://github.com/swfans/swars) (GPL-3.0+), whose rewrite of Miles AIL 3's
   XMIDI sequencer (`bfsoundlib`) is the base of `crates/sr-miles/src/xmidi.rs`.
+- **raincz**, for [mgcarpet](https://github.com/raincz/mgcarpet) (GPL-3), whose RNC ProPack unpacker is the base of
+  `crates/sr-runtime/src/rnc.rs` (Hi-Octane's sound bank).
 - The Screamer 2 work was developed with [Claude Code](https://claude.com/claude-code).

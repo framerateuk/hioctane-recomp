@@ -34,6 +34,7 @@ pub mod native;
 pub mod glide;
 pub mod ports;
 pub mod profile;
+pub mod rnc;
 pub mod sampler;
 pub mod sel;
 pub mod segjit;

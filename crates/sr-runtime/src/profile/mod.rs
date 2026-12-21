@@ -5,6 +5,7 @@
 //! address before patching, so a wrong profile can never patch the wrong code.
 
 mod hioctane;
+mod hioctane_intro;
 mod s2_3dfx;
 mod s2_soft;
 mod screamer;
