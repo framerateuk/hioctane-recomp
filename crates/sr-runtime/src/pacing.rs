@@ -27,6 +27,18 @@ static ADDR: AtomicU32 = AtomicU32::new(0);
 /// The race rate last logged.
 static LOGGED: AtomicU8 = AtomicU8::new(0);
 
+/// Hi-Octane's game speed: race steps (pictures) per second, the player's setting (`profile/hioctane.rs` paces
+/// to it; 0 = its default).
+static GAME_HZ: AtomicU32 = AtomicU32::new(0);
+
+pub fn set_game_hz(steps_per_second: u32) {
+    GAME_HZ.store(steps_per_second, Ordering::Relaxed);
+}
+
+pub fn game_hz() -> u32 {
+    GAME_HZ.load(Ordering::Relaxed)
+}
+
 /// Ticks per menu frame (50 frames per second).
 pub const MENU_TICKS: u8 = 2;
 

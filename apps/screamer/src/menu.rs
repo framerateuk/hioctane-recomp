@@ -14,6 +14,9 @@ use sr_render::overlay::{Item, Menu, Row, Tab, Value};
 
 use crate::settings::{InputMode, Settings};
 
+/// The game is Hi-Octane (its own options shown).
+pub static HIOCTANE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Everything a change may need to reach.
 pub struct Context {
     pub settings: Mutex<Settings>,
@@ -83,6 +86,11 @@ fn pct(x: f32) -> i32 {
 }
 
 pub fn build(s: &Settings, crt: &sr_crt::SharedCrt) -> Menu {
+    build_for(s, crt, HIOCTANE.load(Relaxed))
+}
+
+/// The menu for Hi-Octane (`hioctane`: its game speed) or Screamer.
+fn build_for(s: &Settings, crt: &sr_crt::SharedCrt, hioctane: bool) -> Menu {
     let p = &s.pad;
     let tabs = vec![
         Tab {
@@ -256,7 +264,23 @@ pub fn build(s: &Settings, crt: &sr_crt::SharedCrt) -> Menu {
         Tab {
             title: "Gameplay".into(),
             page: 0,
-            rows: vec![
+            rows: [
+                if hioctane {
+                    vec![
+                        section("Speed"),
+                        top(number(
+                            "game_speed",
+                            "Game speed",
+                            s.game_speed as i32,
+                            (15, 30, 1),
+                            " steps/s",
+                            "One race step per picture: the game ran as fast as the PC could. 22 = as in 1995.",
+                        )),
+                    ]
+                } else {
+                    Vec::new()
+                },
+                vec![
                 section("Game"),
                 top(choice(
                     "unlock_all",
@@ -296,7 +320,9 @@ pub fn build(s: &Settings, crt: &sr_crt::SharedCrt) -> Menu {
                     },
                     "The car physics depends on it: at 33, cars handle as on 1997 PCs. The picture stays smooth.",
                 )),
-            ],
+                ],
+            ]
+            .concat(),
         },
         crate::crt_menu::tab(s, crt),
     ];
@@ -450,6 +476,10 @@ pub fn apply(ctx: &Context, menu: &mut Menu) {
             "pedal_curve" => s.pad.pedal_curve = CURVES[index(menu, id).min(CURVES.len() - 1)],
             "compensate" => s.pad.compensate_game_dead_zone = index(menu, id) == 1,
             "vibration" => s.pad.vibration = sr_input::rumble::Level::ALL[index(menu, id).min(3)],
+            "game_speed" => {
+                s.game_speed = num(menu, id).clamp(15, 30) as u32;
+                sr_runtime::pacing::set_game_hz(s.game_speed);
+            }
             "sim_rate" => {
                 s.simulation_rate = [33, 50, 25][index(menu, "sim_rate").min(2)];
                 sr_runtime::pacing::set_rate(s.simulation_rate);
@@ -484,6 +514,17 @@ pub fn apply(ctx: &Context, menu: &mut Menu) {
 mod tests {
     use super::*;
     use sr_render::overlay::Layout;
+
+    #[test]
+    fn hioctane_game_speed_shown_and_fitting() {
+        let m = build_for(&Settings::default(), &sr_crt::CrtLive::new(Default::default(), None), true);
+        assert!(m.layout_problems().is_empty(), "{:#?}", m.layout_problems());
+        assert!(matches!(m.item("game_speed").map(|i| &i.value), Some(Value::Number { value: 22, min: 15, max: 30, .. })));
+        for (w, h, scale) in [(1280, 720, 2), (960, 720, 2), (1280, 800, 2)] {
+            let l = Layout::new(&m, w, h);
+            assert_eq!((l.scale, l.scrolls), (scale, false), "{w} x {h}");
+        }
+    }
 
     #[test]
     fn every_option_once_and_fitting() {

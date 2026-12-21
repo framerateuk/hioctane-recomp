@@ -1318,3 +1318,37 @@ fn feature_costs() {
         );
     }
 }
+
+// ---- shade tables (Combine::Lookup) ----
+
+#[test]
+fn lookup_reads_the_shade_table_by_index_and_row() {
+    let h = Harness::new(64, 48);
+    // the tile: palette indices 70 (left half) and 200 (right half)
+    let tile = TextureData { width: 64, height: 64, format: TexFormat::Intensity8, pixels: (0..64 * 64).map(|i| if i % 64 < 32 { 70 } else { 200 }).collect(), mipmaps: Mipmaps::None, key: None };
+    // the table: four layers of 64 indices x 64 rows; each entry's colour says where it is (layer, column, row)
+    let table = |k: u8| TextureData {
+        width: 64,
+        height: 64,
+        format: TexFormat::Rgba8,
+        pixels: (0..64u32 * 64).flat_map(|i| [k * 60, (i % 64) as u8 * 4, (i / 64) as u8 * 4, 255]).collect(),
+        mipmaps: Mipmaps::None,
+        key: None,
+    };
+    let scene = SceneData {
+        textures: vec![table(0), table(1), table(2), table(3), tile],
+        materials: vec![Material { combine: Combine::Lookup { table: 0 }, ..Material::opaque(4) }],
+        ..Default::default()
+    };
+    // row 10 (vertex red 40 = 10 x 4, plus a fraction: truncated), under fog that the lookup must not add
+    let quad = square(0, 0.0, 0.0, 0.0, 4000.0, [42, 0, 0, 255]);
+    let mut v = view();
+    v.fog = Some(Fog::linear(0x00ff00, 100.0, 200.0));
+    let frame = FrameData { views: vec![v], meshes: vec![FrameMesh { origin: [0.0, 0.0, 1000.0], mesh: quad }], ..Default::default() };
+    h.clear([0.0; 4]);
+    h.native(&scene, &frame, 0.0);
+    let c = h.colors();
+    // index 70: layer 1, column 6; index 200: layer 3, column 8
+    assert_eq!(h.color_at(&c, 20, 24), [60, 24, 40, 255], "left half, index 70");
+    assert_eq!(h.color_at(&c, 44, 24), [180, 32, 40, 255], "right half, index 200");
+}

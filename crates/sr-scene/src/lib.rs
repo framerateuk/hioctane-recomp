@@ -352,6 +352,13 @@ pub enum Combine {
     Modulate,
     /// colour = texel, alpha = texel alpha * vertex alpha.
     Replace,
+    /// A software renderer's shade table: the texture holds palette indices (each texel's red
+    /// byte, e.g. [`TexFormat::Intensity8`]), read without filtering; the vertex colour's red
+    /// byte / 4 is the row (interpolated, then truncated); colour = texture `table + index / 64`
+    /// at (index % 64, row): four textures of the material texture's size and format, one per
+    /// 64 indices, as many rows as the texture is high. Alpha = vertex alpha. No fog: the rows
+    /// carry it (the vertex colour fades toward the table's fog row).
+    Lookup { table: u32 },
 }
 
 /// A mesh vertex.

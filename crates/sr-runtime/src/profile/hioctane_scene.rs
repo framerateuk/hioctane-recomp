@@ -33,7 +33,7 @@ use crate::Machine;
 use crate::cpu::HookFrame;
 use crate::hooks::HookResult;
 use crate::mem;
-use crate::native::scene::{Camera, Fog, FrameData, FrameMesh, Material, Mesh, MeshRange, Mipmaps, Projection, SceneData, Sky, TexFormat, TextureData, Vertex, View, Wrap};
+use crate::native::scene::{Camera, Combine, Fog, FrameData, FrameMesh, Material, Mesh, MeshRange, Mipmaps, Projection, SceneData, Sky, TexFormat, TextureData, Vertex, View, Wrap};
 
 // link addresses
 const LEVEL: u32 = 0xb92f8;
@@ -49,6 +49,9 @@ const CENTRE: u32 = 0x1183b4;
 const FOCAL: u32 = 0xa8c50;
 const FAR: u32 = 0x1183bc;
 const FADE: u32 = 0x1183c4;
+/// The shade's fade with distance (`20fa0`): between `[FADE]` and `[FAR]`, shade x (`[FADE_TO]` - d) / `[FADE_DIV]`.
+const FADE_TO: u32 = 0x1183c0;
+const FADE_DIV: u32 = 0x1183cc;
 const VIEW_CELLS: u32 = 0xa8c4c;
 const BUF: u32 = 0xb3ae4;
 const PITCH: u32 = 0xb3af0;
@@ -177,29 +180,19 @@ fn palette() -> Box<[u32; 256]> {
     p
 }
 
-/// Colour of each shade level (0..64) through the shade table, per channel: the median ratio of a texel's shaded
-/// colour to its own; levels below 32 (toward the fog) stay at 1 (the vertex colour cannot brighten).
-fn shade_curve(m: &Machine, pal: &[u32; 256]) -> [[f32; 3]; 64] {
-    let t = m.img.link(SHADES);
-    let ch = |c: u32, k: usize| ((c >> (16 - 8 * k)) & 255) as f32;
-    let mut out = [[1.0f32; 3]; 64];
-    for (l, o) in out.iter_mut().enumerate().skip(33) {
-        for (k, v) in o.iter_mut().enumerate() {
-            let mut r: Vec<f32> = (0..256u32).filter(|&i| ch(pal[i as usize], k) > 24.0).map(|i| ch(pal[rd8(t + 256 * l as u32 + i) as usize], k) / ch(pal[i as usize], k)).collect();
-            if r.is_empty() {
-                continue;
-            }
-            r.sort_by(|a, b| a.total_cmp(b));
-            *v = r[r.len() / 2].clamp(0.0, 1.0);
-        }
-    }
-    out
+/// The view a frame's corners are shaded for: the engine's Q14 matrix, the camera (scene units) and its fade
+/// (`[1183c4]`, `[1183bc]`, `[1183c0]`, `[1183cc]`).
+#[derive(Clone, Copy, Debug)]
+struct ShadeView {
+    matrix: [i32; 9],
+    cam: [f64; 3],
+    fade: [i64; 4],
 }
 
 struct Builder<'a> {
     m: &'a Machine,
     lv: Level,
-    curve: &'a [[f32; 3]; 64],
+    view: ShadeView,
     uv: &'a [[[f32; 2]; 4]],
     origin: [f64; 3],
     /// Per tile: vertices and indices.
@@ -213,12 +206,24 @@ impl Builder<'_> {
         ([CELL * c as f64, LIFT * self.lv.height(c, r) + CELL * l as f64, -CELL * r as f64], self.lv.shade(c, r))
     }
 
-    fn colour(&self, shade: u32) -> [u8; 4] {
-        let s = (shade as f32 / 256.0).clamp(0.0, 63.0);
-        let (i, f) = (s.floor() as usize, s.fract());
-        let (a, b) = (self.curve[i], self.curve[(i + 1).min(63)]);
-        let v = |k: usize| ((a[k] + (b[k] - a[k]) * f) * 255.0).round().clamp(0.0, 255.0) as u8;
-        [v(0), v(1), v(2), 255]
+    /// A corner's vertex colour: its shade (16.16 row of the shade table) faded with distance as `20fa0` does,
+    /// d = z + (|x| + |y|) / 4 in the view; the row x 4 in each byte (`Combine::Lookup`).
+    fn colour(&self, p: [f64; 3], shade: u32) -> [u8; 4] {
+        let v = &self.view;
+        let d = [p[0] - v.cam[0], p[1] - v.cam[1], p[2] - v.cam[2]];
+        let e: [f64; 3] = std::array::from_fn(|k| (0..3).map(|j| v.matrix[3 * k + j] as f64 * d[j]).sum::<f64>() / 16384.0);
+        let dist = (e[2] + (e[0].abs() + e[1].abs()) / 4.0).floor() as i64;
+        let s = shade as u16 as i16 as i64;
+        let [near, far, to, div] = v.fade;
+        let val = if dist <= near {
+            s << 8
+        } else if dist >= far {
+            0x8000
+        } else {
+            s * (to - dist) / div.max(1) + 0x8000
+        };
+        let r = (val >> 14).clamp(0, 255) as u8;
+        [r, r, r, 255]
     }
 
     /// A quad P0..P3 (the engine's order: UV rows 0..3 of `entry`), split as the engine does: odd parity along
@@ -230,7 +235,7 @@ impl Builder<'_> {
         let uv = self.uv[(entry as usize).min(self.uv.len() - 1)];
         let origin = self.origin;
         let odd = (cell.0 + cell.1) & 1 == 1;
-        let cols: [[u8; 4]; 4] = std::array::from_fn(|i| self.colour(p[i].1));
+        let cols: [[u8; 4]; 4] = std::array::from_fn(|i| self.colour(p[i].0, p[i].1));
         let (vs, is) = self.tiles.entry(tile).or_default();
         let base = vs.len() as u32;
         for i in 0..4 {
@@ -305,7 +310,6 @@ struct Built {
     sky_texture: Option<u32>,
     /// Material of each tile.
     mats: Vec<Option<u32>>,
-    curve: [[f32; 3]; 64],
     uv: Vec<[[f32; 2]; 4]>,
     summary: String,
 }
@@ -340,6 +344,13 @@ fn build(m: &Machine) -> Option<Built> {
     let started = std::time::Instant::now();
     let pal = palette();
     let mut scene = SceneData::default();
+    // the shade table (64 rows x 256 indices) as four 64 x 64 textures, one per 64 indices
+    let shades = m.img.link(SHADES);
+    let table = scene.textures.len() as u32;
+    for k in 0..4u32 {
+        let px: Vec<u8> = (0..64u32).flat_map(|row| (0..64u32).map(move |col| rd8(shades + 256 * row + 64 * k + col) as u8)).collect();
+        scene.textures.push(TextureData { width: 64, height: 64, format: TexFormat::Indexed8 { palette: pal.clone() }, pixels: px, mipmaps: Mipmaps::None, key: None });
+    }
     let tiles = m.img.link(TILES);
     let mut mats = vec![None; 256];
     for (t, slot) in mats.iter_mut().enumerate() {
@@ -351,9 +362,9 @@ fn build(m: &Machine) -> Option<Built> {
         for y in 0..64 {
             px.extend_from_slice(unsafe { mem::slice(p + 256 * y, 64) });
         }
-        scene.textures.push(TextureData { width: 64, height: 64, format: TexFormat::Indexed8 { palette: pal.clone() }, pixels: px, mipmaps: Mipmaps::None, key: None });
+        scene.textures.push(TextureData { width: 64, height: 64, format: TexFormat::Intensity8, pixels: px, mipmaps: Mipmaps::None, key: None });
         *slot = Some(scene.materials.len() as u32);
-        scene.materials.push(Material { wrap: [Wrap::Clamp; 2], ..Material::opaque(scene.textures.len() as u32 - 1) });
+        scene.materials.push(Material { wrap: [Wrap::Clamp; 2], combine: Combine::Lookup { table }, ..Material::opaque(scene.textures.len() as u32 - 1) });
     }
     let sky = rd(m.img.link(SKY_PIC));
     let sky_texture = mem::readable(sky, 65536).then(|| {
@@ -361,26 +372,19 @@ fn build(m: &Machine) -> Option<Built> {
         scene.textures.push(TextureData { width: 256, height: 256, format: TexFormat::Indexed8 { palette: pal.clone() }, pixels: px, mipmaps: Mipmaps::None, key: None });
         scene.textures.len() as u32 - 1
     });
-    let curve = shade_curve(m, &pal);
-    let summary = format!(
-        "level {base:#x}: {} tiles, shade curve 40 {:.2} 48 {:.2} 56 {:.2}, sky {}, {} ms",
-        scene.materials.len(),
-        curve[40][1],
-        curve[48][1],
-        curve[56][1],
-        sky_texture.is_some(),
-        started.elapsed().as_millis()
-    );
-    Some(Built { scene, sky_texture, mats, curve, uv: uv_entries(m), summary })
+    let summary = format!("level {base:#x}: {} tiles, sky {}, {} ms", scene.materials.len(), sky_texture.is_some(), started.elapsed().as_millis());
+    Some(Built { scene, sky_texture, mats, uv: uv_entries(m), summary })
 }
 
 /// The world as the engine has it now: the cells within `radius` of the camera's cell (columns wrap, rows outside
 /// the grid are cell 0, as the engine reads them), one range per tile.
-fn world_mesh(m: &Machine, b: &Built, pos: [u32; 3], radius: i32) -> Option<(FrameMesh, u32)> {
+fn world_mesh(m: &Machine, b: &Built, fs: &FrameState, radius: i32) -> Option<(FrameMesh, u32)> {
     let base = level_base(m)?;
+    let pos = fs.pos;
     let (c0, r0) = ((pos[0] >> 8) as i32, (pos[1] >> 8) as i32);
     let origin = [CELL * c0 as f64, 0.0, -CELL * r0 as f64];
-    let mut w = Builder { m, lv: Level { base }, curve: &b.curve, uv: &b.uv, origin, tiles: BTreeMap::new(), faces: 0 };
+    let view = ShadeView { matrix: fs.matrix, cam: [8.0 * pos[0] as f64, 8.0 * pos[2] as f64, -8.0 * pos[1] as f64], fade: fs.shade_fade };
+    let mut w = Builder { m, lv: Level { base }, view, uv: &b.uv, origin, tiles: BTreeMap::new(), faces: 0 };
     for r in r0 - radius..=r0 + radius {
         for c in c0 - radius..=c0 + radius {
             w.cell(c, r);
@@ -411,6 +415,8 @@ struct FrameState {
     centre: [f32; 2],
     far: f32,
     fade: f32,
+    /// The shade's fade (`ShadeView::fade`).
+    shade_fade: [i64; 4],
     /// The sky: texel at the view's top left, its change per pixel along x, along y; None: no sky (fog colour).
     sky: Option<[f32; 6]>,
 }
@@ -491,6 +497,7 @@ fn frame_state(m: &Machine, pitch: u32) -> FrameState {
         centre: [cx as f32, cy as f32],
         far: far as f32,
         fade: fade as f32,
+        shade_fade: [fade as i64, far as i64, rd(l(FADE_TO)) as i32 as i64, rd(l(FADE_DIV)) as i32 as i64],
         sky,
     }
 }
@@ -527,7 +534,7 @@ fn sky(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
         }
         n.drawing = ready && !fake();
         if ready {
-            let world = n.built.as_ref().and_then(|b| world_mesh(mm, &b.1, st.pos, radius));
+            let world = n.built.as_ref().and_then(|b| world_mesh(mm, &b.1, &st, radius));
             if let Some((mesh, faces)) = world {
                 if n.frames % 300 == 0 {
                     crate::debug!("hio native: frame {}: {faces} faces, {} vertices around {:?}", n.frames, mesh.mesh.vertices.len(), st.pos);
@@ -746,7 +753,12 @@ fn cpu_render(sc: &SceneData, meshes: &[FrameMesh], v: &View, w: usize, h: usize
     for fm in meshes {
         let mesh = &fm.mesh;
         for range in &mesh.ranges {
-            let Some(tex) = sc.materials.get(range.material as usize).and_then(|m| m.texture).and_then(|t| sc.textures.get(t as usize)) else { continue };
+            let Some(mat) = sc.materials.get(range.material as usize) else { continue };
+            let Some(tex) = mat.texture.and_then(|t| sc.textures.get(t as usize)) else { continue };
+            let lookup = match mat.combine {
+                Combine::Lookup { table } => Some(table as usize),
+                _ => None,
+            };
             let idx = &mesh.indices[range.indices.start as usize..range.indices.end as usize];
             for t in idx.chunks_exact(3) {
                 let vs = [t[0], t[1], t[2]].map(|i| {
@@ -792,10 +804,19 @@ fn cpu_render(sc: &SceneData, meshes: &[FrameMesh], v: &View, w: usize, h: usize
                         let s = (b0 * sp[0].3 + b1 * sp[1].3 + b2 * sp[2].3) / iz;
                         let u = (b0 * sp[0].4 + b1 * sp[1].4 + b2 * sp[2].4) / iz;
                         let k: [f32; 3] = std::array::from_fn(|i| ((b0 * sp[0].5[i] + b1 * sp[1].5[i] + b2 * sp[2].5[i]) / iz) as f32);
-                        let c = texel(tex, s.clamp(0.0, 0.9999) as f32, u.clamp(0.0, 0.9999) as f32);
-                        let t = [(c >> 16) & 255, (c >> 8) & 255, c & 255];
-                        let mut ch: [f32; 3] = std::array::from_fn(|i| t[i] as f32 * k[i]);
-                        if let Some(f) = fog {
+                        let (s, u) = (s.clamp(0.0, 0.9999) as f32, u.clamp(0.0, 0.9999) as f32);
+                        let mut ch: [f32; 3];
+                        if let Some(tb) = lookup {
+                            let i = tex.pixels[(u * tex.height as f32) as usize * tex.width as usize + (s * tex.width as f32) as usize] as usize;
+                            let row = ((k[0] * 255.0 / 4.0) as usize).min(63);
+                            let c = sc.textures.get(tb + i / 64).map_or(0xff00ff, |t| texel(t, (i % 64) as f32 / 64.0 + 0.001, row as f32 / 64.0 + 0.001));
+                            ch = [(c >> 16) & 255, (c >> 8) & 255, c & 255].map(|v| v as f32);
+                        } else {
+                            let c = texel(tex, s, u);
+                            let t = [(c >> 16) & 255, (c >> 8) & 255, c & 255];
+                            ch = std::array::from_fn(|i| t[i] as f32 * k[i]);
+                        }
+                        if let (Some(f), None) = (fog, lookup) {
                             let wi = (0..64).find(|&i| Fog::index_to_w(i) >= z).unwrap_or(63);
                             let a = f.table[wi] as f32 / 255.0;
                             let fc = [(f.color >> 16) & 255, (f.color >> 8) & 255, f.color & 255];

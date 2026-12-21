@@ -341,7 +341,9 @@ fn hioctane_pad(player: &sr_input::PadSettings) -> sr_input::PadSettings {
 
 /// Hi-Octane's keys on the controller (the rest of the DOSBox map): the weapons' keys too (Z / X / C, so they
 /// work whichever input the game listens to), Y = P (pause), the right stick = the views (up 1 cockpit, right 2
-/// near, down 3 medium, left 4 far), Start = Enter, View = Esc, the D-pad = the arrows (menus).
+/// near, down 3 medium, left 4 far), Start = Enter, View = F12 (the settings, as in Screamer), the right stick's click
+/// = Esc, the D-pad = the arrows (menus), LB / RB = Page Up / Down (the settings' tabs). (For now, until the
+/// controls are remapped.)
 fn hioctane_keys() -> Vec<(sr_input::Source, u8, bool)> {
     use sr_input::{Source, Stick};
     vec![
@@ -354,7 +356,10 @@ fn hioctane_keys() -> Vec<(sr_input::Source, u8, bool)> {
         (Source::HalfAxis(Stick::RY, false), 0x04, false), // down: 3, chase medium
         (Source::HalfAxis(Stick::RX, false), 0x05, false), // left: 4, chase far
         (Source::Button(0x0010), 0x1c, false), // Start: Enter
-        (Source::Button(0x0020), 0x01, false), // View: Esc
+        (Source::Button(0x0020), 0x58, false), // View: F12, the settings (as Screamer's)
+        (Source::Button(0x0080), 0x01, false), // right stick click: Esc
+        (Source::Button(0x0100), 0x49, true),  // LB: Page Up, the settings' tabs
+        (Source::Button(0x0200), 0x51, true),  // RB: Page Down
         (Source::Button(0x0001), 0x48, true),  // D-pad: arrows
         (Source::Button(0x0002), 0x50, true),
         (Source::Button(0x0004), 0x4b, true),
@@ -640,6 +645,7 @@ fn main() -> ExitCode {
         if std::env::var_os("SR_DETERMINISTIC").is_some() {
             sr_runtime::time::set_deterministic(true);
         }
+        sr_runtime::pacing::set_game_hz(settings.game_speed);
         if let Some(script) = &args.keys {
             if let Err(e) = keyscript::spawn(script, sr_runtime::events::push_scancode) {
                 log::write(Level::Error, format_args!("--keys: {e}"));
@@ -695,6 +701,7 @@ fn main() -> ExitCode {
     audio.set_volumes(sr_audio::Volumes { master: settings.master_volume, music: settings.music_volume, sfx: settings.sfx_volume });
     audio.set_original_mixing(settings.original_mixing);
     let hioctane = is_hioctane(&disc);
+    menu::HIOCTANE.store(hioctane, std::sync::atomic::Ordering::Relaxed);
     let pad = Arc::new(Mutex::new(if hioctane { hioctane_pad(&settings.pad) } else { settings.pad.clone() }));
     // CRT emulation: the shader library next to the program (crt-shaders.pak, generated from
     // ShaderGlass; without it the CRT tab says so) and the settings the renderer follows
@@ -864,6 +871,7 @@ fn main() -> ExitCode {
     sr_render::window::init_dpi();
     sr_runtime::widescreen::MENUS_WIDE.store(settings.wide_menus, std::sync::atomic::Ordering::Relaxed);
     sr_runtime::pacing::set_rate(settings.simulation_rate);
+    sr_runtime::pacing::set_game_hz(settings.game_speed);
     sr_runtime::visibility::set_mode(std::env::var("SR_VISIBILITY").ok().and_then(|v| v.parse().ok()).unwrap_or(settings.visibility));
     sr_runtime::conditions::set(std::env::var("SR_CONDITION").ok().and_then(|v| v.parse().ok()).unwrap_or(settings.conditions));
     sr_runtime::lod::set_forced(std::env::var("SR_DETAIL").map(|v| v != "0").unwrap_or(settings.max_detail));

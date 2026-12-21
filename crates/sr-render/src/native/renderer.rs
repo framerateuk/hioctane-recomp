@@ -71,6 +71,8 @@ const F_STAND: u32 = 128;
 /// `docs/re/native/polygons.md`: it turns the fog off for them; fogging their colour toward
 /// the night's black fog darkens instead of lighting, the headlights' beams).
 const F_NOFOG: u32 = 256;
+/// `Combine::Lookup`: the texel is an index into the shade table layers in `env` (uint bits).
+const F_LOOKUP: u32 = 512;
 
 const V_MIRROR: u32 = 1;
 const V_FADES: u32 = 2;
@@ -851,6 +853,21 @@ impl NativeRenderer {
                 stats.animated += 1;
             }
         }
+        // shade-table materials: the texture and its table's four layers in one array
+        let mut mat_lookup: Vec<Option<[u32; 4]>> = vec![None; scene.materials.len()];
+        for (i, m) in scene.materials.iter().enumerate() {
+            let (Some(t), Combine::Lookup { table }) = (m.texture, m.combine) else { continue };
+            if mat_tex[i].is_some() || (table as usize + 4) > scene.textures.len() {
+                continue;
+            }
+            if let Some((g, layers)) = packer.add_frames(scene, &[t, table, table + 1, table + 2, table + 3], None) {
+                for k in [t, table, table + 1, table + 2, table + 3] {
+                    referenced[k as usize] = true;
+                }
+                mat_tex[i] = Some((g, layers[0]));
+                mat_lookup[i] = Some([layers[1], layers[2], layers[3], layers[4]]);
+            }
+        }
         for (i, m) in scene.materials.iter().enumerate() {
             let Some(t) = m.texture else { continue };
             if mat_tex[i].is_some() {
@@ -906,6 +923,10 @@ impl NativeRenderer {
             }
             if m.combine == Combine::Replace {
                 flags |= F_REPLACE;
+            }
+            if let Some(l) = mat_lookup[i] {
+                flags |= F_LOOKUP;
+                env = l.map(f32::from_bits);
             }
             if matches!(m.transparency, Transparency::Blended(b) if b.src == BlendFactor::DstColor || b.dst == BlendFactor::SrcColor) {
                 flags |= F_NOFOG;

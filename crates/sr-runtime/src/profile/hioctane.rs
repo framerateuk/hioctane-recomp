@@ -30,7 +30,7 @@ const TIMER_HANDLE: u32 = 0xdad79;
 const TICK: u32 = 0x4e470;
 const TICK_HZ: u32 = 120;
 /// Game turns (pictures) a second: see `pace`.
-const FRAME_HZ: f64 = 30.0;
+const FRAME_HZ: f64 = 22.0;
 
 pub fn install(m: &mut Machine) -> Result<(), String> {
     m.core_only = true;
@@ -233,13 +233,17 @@ fn system(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
 
 /// The game's own speed: one game turn per picture, nothing waits for a clock (the race counter goes up once per
 /// frame; DOSBox at twice the cycles races twice as fast). the DOSBox Pure (77,000 cycles x 1.6) gives about
-/// 31 turns a second on the starting grid, so the pictures are paced to 30 a second (half the Deck's 60 Hz).
-/// `SR_FRAME_HZ` sets another rate (tests; 0 = unpaced).
+/// 31 turns a second on the starting grid, slower on busy tracks: it ran as fast as the PC allowed. The pictures are
+/// paced to the player's game speed (`pacing::game_hz`, the settings' Gameplay tab, 15..30), 22 a second by default
+/// (a player, 21 Dec 2026: "22 felt much more like the game felt"; at 30 the busy tracks race too fast). `SR_FRAME_HZ` overrides both (tests; 0 = unpaced).
 fn pace() {
     use std::cell::Cell;
     use std::time::{Duration, Instant};
-    static HZ: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
-    let hz = *HZ.get_or_init(|| std::env::var("SR_FRAME_HZ").ok().and_then(|v| v.parse().ok()).unwrap_or(FRAME_HZ));
+    static FORCED: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    let hz = FORCED.get_or_init(|| std::env::var("SR_FRAME_HZ").ok().and_then(|v| v.parse().ok())).unwrap_or_else(|| match crate::pacing::game_hz() {
+        0 => FRAME_HZ,
+        n => n as f64,
+    });
     if hz <= 0.0 {
         return;
     }

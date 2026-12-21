@@ -69,6 +69,7 @@ struct Mat
 #define F_ANIM_ENV 64
 #define F_STAND    128
 #define F_NOFOG    256
+#define F_LOOKUP   512   // Combine::Lookup: the texel is an index into the shade table layers asuint(env)
 
 #define STATIC_BIT 0x80000000u
 
@@ -297,14 +298,27 @@ float4 ps_main(PsIn i) : SV_Target
         // colour key: keyed texels have alpha 0 (baked at upload, compared after the palette)
         if ((m.flags & F_KEYED) && t.a < 0.5)
             discard;
-        c = (m.flags & F_REPLACE) ? float4(t.rgb, t.a * c.a) : c * t;
+        if (m.flags & F_LOOKUP)
+        {
+            // the index texel (no filtering), the row from the vertex colour (red / 4, truncated)
+            uint w, h, n, lv;
+            tex.GetDimensions(0, w, h, n, lv);
+            int2 p = clamp(int2(floor(i.uv * float2(w, h))), int2(0, 0), int2(w, h) - 1);
+            uint idx = (uint)round(tex.Load(int4(p, i.slice, 0)).r * 255.0);
+            uint row = min((uint)(i.color.r * (255.0 / 4.0)), h - 1);
+            uint4 tl = asuint(m.env);
+            uint s = idx < 64 ? tl.x : idx < 128 ? tl.y : idx < 192 ? tl.z : tl.w;
+            c = float4(tex.Load(int4(idx & 63, row, s, 0)).rgb, c.a);
+        }
+        else
+            c = (m.flags & F_REPLACE) ? float4(t.rgb, t.a * c.a) : c * t;
     }
     // the overlays' depth pass: only their opaque texels (renderer.rs DRAW_OVERLAY_DEPTH)
     if (draw.z > 0.0 && c.a < draw.z)
         discard;
     // fog: not on the sky, nor on blends that multiply by the frame buffer (the game turns
     // it off for them: its 2 x src x dst decals, the headlights' beams at night)
-    if (clip.z > 0.5 && !(m.flags & (F_SKY | F_NOFOG)))
+    if (clip.z > 0.5 && !(m.flags & (F_SKY | F_NOFOG | F_LOOKUP)))
         c.rgb = lerp(c.rgb, fog_color.rgb, fog_from_w(i.depth * clip.w));
     return c;
 }

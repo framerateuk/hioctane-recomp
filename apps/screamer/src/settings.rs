@@ -71,6 +71,8 @@ pub struct Settings {
     pub conditions: u8,
     /// Simulation steps per second (25, 33 or 50).
     pub simulation_rate: u32,
+    /// Hi-Octane: race steps per second (15..30; the game has no clock, its speed is its frame rate).
+    pub game_speed: u32,
     pub pad: PadSettings,
     /// CRT emulation (`[crt]`): the CRT tab's options; `crt.params` holds the chosen
     /// preset's changed parameters (filled from `crt_params` when used).
@@ -114,6 +116,7 @@ impl Default for Settings {
             unlock_all: false,
             conditions: 0,
             simulation_rate: 33,
+            game_speed: 22,
             pad: PadSettings::default(),
             crt: sr_crt::CrtSettings::default(),
             crt_favorites: Vec::new(),
@@ -351,6 +354,9 @@ impl Settings {
              ; simulation steps per second: 33 (as 1997 hardware ran the game; default), 50 or 25. The car\n\
              ; physics depends on it (at 50 cars slide more); the picture stays smooth at any rate\n\
              simulation_rate = {}\n\
+             ; Hi-Octane: race steps per second, 15 to 30 (the game has no clock: it ran as fast as the PC\n\
+             ; allowed, so its speed is its frame rate; 22 = as it felt in 1995 (default), 30 = a fast PC)\n\
+             game_speed = {}\n\
              \n\
              [controller]\n\
              ; inputs: LX LY RX RY (stick axes), LX+ LX- LY+ ... (half axes), LT RT (triggers),\n\
@@ -408,6 +414,7 @@ impl Settings {
             on_off(self.unlock_all),
             ["game", "day", "night", "fog", "no_fog"][self.conditions.min(sr_runtime::conditions::NO_FOG) as usize],
             self.simulation_rate,
+            self.game_speed,
             sources(&p.steer),
             sources(&p.accelerate),
             sources(&p.brake),
@@ -528,6 +535,7 @@ impl Settings {
                 "graphics.fps_cap" => num(0.0, 1000.0).map(|x| s.fps_cap = x as u32).is_some(),
                 "graphics.depth_buffer" => flag().map(|b| s.depth_buffer = b).is_some(),
                 "gameplay.simulation_rate" => num(20.0, 60.0).map(|x| s.simulation_rate = x as u32).is_some(),
+                "gameplay.game_speed" => num(15.0, 30.0).map(|x| s.game_speed = x as u32).is_some(),
                 "graphics.show_fps" => flag().map(|b| s.show_fps = b).is_some(),
                 "graphics.detail" => match v.to_ascii_lowercase().as_str() {
                     "maximum" | "max" | "high" => Some(true),
