@@ -17,6 +17,17 @@ pub fn set_ext(e: f32) {
     EXT.store(e.max(0.0).to_bits(), Ordering::Relaxed);
 }
 
+static HUD_REACH: AtomicU32 = AtomicU32::new(0x7f80_0000);
+
+/// How far (game pixels) a HUD element anchored to a side moves outwards at most: the whole extension unless set.
+pub fn hud_reach() -> f32 {
+    f32::from_bits(HUD_REACH.load(Ordering::Relaxed))
+}
+
+pub fn set_hud_reach(r: f32) {
+    HUD_REACH.store(r.max(0.0).to_bits(), Ordering::Relaxed);
+}
+
 static SCALE: AtomicU32 = AtomicU32::new(0x3f80_0000);
 
 /// Screen pixels per game pixel (the renderer's scene height / 480).

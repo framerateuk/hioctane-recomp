@@ -110,7 +110,7 @@ pub fn init(m: &mut Machine) -> Result<(), String> {
         dumped: 0,
         pixels: Vec::new(),
         px: Vec::new(),
-        mask: Vec::new(),
+        mask: Vec::new(), sides: Vec::new(),
         frames: 0,
         draw_avg: 0.0,
         slot_avg: 1.0 / 60.0,
@@ -341,6 +341,8 @@ struct Presenter {
     pixels: Vec<u8>,
     px: Vec<u16>,
     mask: Vec<bool>,
+    /// The pixels of the picture that follow the view's sides (`Sides`).
+    sides: Vec<bool>,
     /// frames shown since the last debug report, and when that was
     frames: u32,
     /// Running average of a frame's composing time (seconds), for the in-between frames' timing.
@@ -363,6 +365,16 @@ static PRESENTER: Mutex<Option<Presenter>> = Mutex::new(None);
 /// and its pixels (palette indices, which it may change: a frame tag it put there); draws the layer and returns
 /// the index that marks where it shows through, or None (the picture alone).
 pub type Underlay = fn(&mut dyn crate::glide::Backend, (u32, u32), &mut [u8]) -> Option<u8>;
+/// Marks the pixels of a picture over the 3D layer (its indices, the layer's index) that follow a widescreen view's
+/// sides: the left half's to the left edge, the right half's to the right; false: none.
+pub type Sides = fn(&[u8], u8, &mut Vec<bool>) -> bool;
+
+static SIDES: std::sync::OnceLock<Sides> = std::sync::OnceLock::new();
+
+pub fn set_sides(f: Sides) {
+    let _ = SIDES.set(f);
+}
+
 static UNDERLAY: std::sync::OnceLock<Underlay> = std::sync::OnceLock::new();
 
 /// Black over the 3D layer, alpha 0-255 (a fade: the game dims the picture through the DAC, the layer's colours
@@ -574,7 +586,18 @@ fn compose(p: &mut Presenter, first: bool) -> Option<(u32, u32, [[u8; 3]; 256])>
         } else {
             Vec::new()
         };
+        // the HUD's pieces that follow the view's sides: a layer of their own
+        let spread = crate::view::ext() > 0.5 && key.is_some_and(|k| SIDES.get().is_some_and(|f| f(&p.pixels, k, &mut p.sides)));
+        if spread {
+            for (m, s) in p.mask.iter_mut().zip(&p.sides) {
+                *m &= !s;
+            }
+        }
         b.lfb_write((0, 0, w, h), &p.px, &p.mask, &[part], None, &sprites);
+        if spread {
+            let halves = [crate::glide::LfbPart { x1: w / 2, anchor: -1, ..part }, crate::glide::LfbPart { x0: w / 2, anchor: 1, ..part }];
+            b.lfb_write((0, 0, w, h), &p.px, &p.sides, &halves, None, &[]);
+        }
     }
     Some((w, h, pal))
 }

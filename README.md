@@ -9,8 +9,8 @@ the 3DFX-style makeover it never had back in the day.**
 <p align="center"><em>On Windows at 3840 x 1600 (21:9 ultrawide).</em></p>
 
 <p align="center">
-  <img src="assets/hioctane/deck-water.jpg" width="49%" alt="Hi-Octane Recomp on the Steam Deck: racing through the water section">
-  <img src="assets/hioctane/deck-canyon.jpg" width="49%" alt="Hi-Octane Recomp on the Steam Deck: explosions and mines in the canyon">
+  <img src="assets/hioctane/deck-pack.jpg" width="49%" alt="Hi-Octane Recomp on the Steam Deck: lap 3 of 11, side by side with a rival, another craft overhead">
+  <img src="assets/hioctane/deck-canyon.jpg" width="49%" alt="Hi-Octane Recomp on the Steam Deck: a target locked ahead in the canyon, smoke over the track">
 </p>
 <p align="center"><em>On the Steam Deck (1280 x 800), the Claude Renderer at 60 fps.</em></p>
 
@@ -31,7 +31,7 @@ the game's own track data.
 
 - **The Claude Renderer**: the track, the craft (the game's own polygon models), sprites and
   shadows drawn in sharp, high-resolution 3D on the GPU (Direct3D 11), with bilinear filtering.
-  The game's own HUD is laid over it.
+  The game's own HUD is laid over it, spread out to the sides of a wide screen (or centred, as in 1995).
 - **Widescreen** that shows more at the sides (Hor+), at any aspect ratio.
 - **A longer view**: the track and the craft on it are drawn up to three times as far as in 1995,
   the fog moved out with them. "Draw distance" in the settings; 100% is the original view.
@@ -112,9 +112,12 @@ texture filtering, 60 frames a second, VSync, the renderer, volumes, controller 
 response, the game speed and CRT shaders. They are kept in `data\settings.ini` beside the
 program. If the game does not start, `logs\runtime.log` says why.
 
+- **Draw distance** (Graphics): 300% by default, three times as far as in 1995. 100% is the original view.
+- **Race HUD** (Graphics): spread out on a wide screen by default, with the shield, position and time on the left, the
+  weapon, kills and map on the right and the rest in the middle. *Original* keeps all of it in the middle.
+
 ## Known limits
 
-- The HUD is the game's own, drawn for 4:3: it stays in the middle of a wide screen.
 - The menus are the game's 640 x 480 pictures: black bars at the sides on a wide screen.
 - The original's network game is not supported.
 

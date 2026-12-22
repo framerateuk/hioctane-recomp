@@ -213,8 +213,11 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
         install_far_objects(m)?;
     }
     if !fake() {
+        super::hioctane_hud::install(m)?;
         if !skip() {
             crate::vga::set_underlay(underlay);
+            crate::vga::set_sides(super::hioctane_hud::split);
+            crate::view::set_hud_reach(super::hioctane_hud::REACH);
         }
     }
     crate::info!("hio native: on ({md})");
@@ -1414,6 +1417,7 @@ fn sky(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
     if !on {
         return HookResult::Resume(tramp);
     }
+    super::hioctane_hud::begin(m);
     let key = track_key(m);
     let ph = palette_hash();
     let src = rd(m.img.link(GAME_PAL));
@@ -1989,12 +1993,19 @@ pub fn present(_m: &Machine) {
     }) else {
         return;
     };
-    if mode().is_none() || !fake() {
+    if mode().is_none() || !(fake() || skip()) {
         return;
     }
     let mut g = NATIVE.lock().unwrap();
     let n = g.get_or_insert_with(Native::default);
     n.shown += 1;
+    if skip() {
+        if frames.contains(&n.shown) {
+            let _ = std::fs::create_dir_all(dir);
+            super::hioctane_hud::dump(dir, n.shown, SKIP_KEY);
+        }
+        return;
+    }
     let Some(step) = n.take_pending() else { return };
     // (SR_HIO_CPU_MID: also the frame halfway from the step before, as the 60 fps frames blend them)
     let mid = std::env::var_os("SR_HIO_CPU_MID").is_some().then(|| n.history.back().map(|a| blend(a, &step, 0.5))).flatten().flatten();

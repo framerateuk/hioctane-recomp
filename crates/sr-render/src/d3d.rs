@@ -2447,7 +2447,7 @@ impl Backend for D3dBackend {
                 let (left, width) = if p.anchor == 2 {
                     (0.0, t_width as f32)
                 } else {
-                    ((self.ext + p.anchor as f32 * self.ext) * sx, self.game.0 as f32 * sx)
+                    ((self.ext + p.anchor as f32 * self.ext.min(sr_runtime::view::hud_reach())) * sx, self.game.0 as f32 * sx)
                 };
                 let kx = width / w.max(1) as f32;
                 unsafe {

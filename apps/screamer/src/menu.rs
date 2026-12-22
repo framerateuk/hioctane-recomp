@@ -113,6 +113,13 @@ fn hioctane_graphics(s: &Settings) -> Vec<Row> {
             "%",
             "Claude Renderer: how far the track, craft and fog reach. 100% = the original game's view.",
         )),
+        top(choice(
+            "hud",
+            "Race HUD",
+            &["Original (centred)", "Spread out"],
+            s.hud_spread as usize,
+            "Widescreen, Claude Renderer. Spread out: position, times, kills and map at the sides of the screen.",
+        )),
         section("Frame rate & VSync"),
         top(choice(
             "frame_rate",
@@ -553,6 +560,10 @@ pub fn apply(ctx: &Context, menu: &mut Menu) {
                 s.view_distance = num(menu, id).clamp(100, 300) as u32;
                 sr_runtime::profile::hioctane_scene::set_view_distance(s.view_distance);
             }
+            "hud" => {
+                s.hud_spread = index(menu, id) == 1;
+                sr_runtime::profile::hioctane_hud::set_spread(s.hud_spread);
+            }
             "sim_rate" => {
                 s.simulation_rate = [33, 50, 25][index(menu, "sim_rate").min(2)];
                 sr_runtime::pacing::set_rate(s.simulation_rate);
@@ -596,6 +607,7 @@ mod tests {
         assert!(m.layout_problems().is_empty(), "{:#?}", m.layout_problems());
         assert!(matches!(m.item("game_speed").map(|i| &i.value), Some(Value::Number { value: 22, min: 15, max: 30, .. })));
         assert!(matches!(m.item("view_distance").map(|i| &i.value), Some(Value::Number { value: 300, min: 100, max: 300, .. })));
+        assert!(m.item("hud").is_some());
         for (w, h, scale) in [(1280, 720, 2), (960, 720, 2), (1280, 800, 2)] {
             let l = Layout::new(&m, w, h);
             assert_eq!((l.scale, l.scrolls), (scale, false), "{w} x {h}");
