@@ -33,6 +33,8 @@ the game's own track data.
   shadows drawn in sharp, high-resolution 3D on the GPU (Direct3D 11), with bilinear filtering.
   The game's own HUD is laid over it.
 - **Widescreen** that shows more at the sides (Hor+), at any aspect ratio.
+- **A longer view**: the track and the craft on it are drawn up to three times as far as in 1995,
+  the fog moved out with them. "Draw distance" in the settings; 100% is the original view.
 - **60 frames a second**: extra frames drawn between the game's steps, for smooth motion.
 - **The game's speed, your choice**: the game had no clock of its own and ran as fast as the PC
   could. Here it runs 22 steps a second by default (a fast 1995 PC); 15 to 30 in the settings.

@@ -6,7 +6,7 @@
 
 pub mod hioctane;
 mod hioctane_intro;
-mod hioctane_scene;
+pub mod hioctane_scene;
 mod hioctane_sprites;
 mod hioctane_survey;
 mod s2_3dfx;

@@ -695,7 +695,7 @@ fn animation_picks_the_frame_per_instance() {
             Instance { phase: 100, ..Instance::new(1, Transform::at([-250.0, 300.0, 1000.0])) },   // env -> 3
             Instance { phase: -5, ..Instance::new(0, Transform::at([100.0, 300.0, 1000.0])) },     // clock -> 2
         ],
-        meshes: vec![FrameMesh { origin: [450.0, 300.0, 1000.0], mesh: quad(0), scenery: false }], // clock -> 2
+        meshes: vec![FrameMesh { origin: [450.0, 300.0, 1000.0], mesh: quad(0).into(), kept: None, scenery: false }], // clock -> 2
         ..Default::default()
     };
     h.clear([0.0; 4]);
@@ -1348,7 +1348,7 @@ fn lookup_reads_the_shade_table_by_index_and_row() {
     let quad = square(0, 0.0, 0.0, 0.0, 4000.0, [42, 0, 0, 255]);
     let mut v = view();
     v.fog = Some(Fog::linear(0x00ff00, 100.0, 200.0));
-    let frame = FrameData { views: vec![v], meshes: vec![FrameMesh { origin: [0.0, 0.0, 1000.0], mesh: quad, scenery: false }], ..Default::default() };
+    let frame = FrameData { views: vec![v], meshes: vec![FrameMesh { origin: [0.0, 0.0, 1000.0], mesh: quad.into(), kept: None, scenery: false }], ..Default::default() };
     h.clear([0.0; 4]);
     h.native(&scene, &frame, 0.0);
     let c = h.colors();
@@ -1384,7 +1384,7 @@ fn lookup_sprites_update_blend_and_have_holes() {
     let draw = |mat: u32, alpha: u8, updates: Vec<TextureUpdate>| {
         let mut quad = square(mat, 0.0, 0.0, 0.0, 4000.0, [42, 0, 0, alpha]);
         quad.ranges[0].material = mat;
-        let frame = FrameData { views: vec![v.clone()], meshes: vec![FrameMesh { origin: [0.0, 0.0, 1000.0], mesh: quad, scenery: false }], texture_updates: updates, ..Default::default() };
+        let frame = FrameData { views: vec![v.clone()], meshes: vec![FrameMesh { origin: [0.0, 0.0, 1000.0], mesh: quad.into(), kept: None, scenery: false }], texture_updates: updates, ..Default::default() };
         h.clear([0.0; 4]);
         h.native(&scene, &frame, 0.0);
         h.colors()
@@ -1432,7 +1432,7 @@ fn lookup_filters_after_the_table() {
     // row 0; the tables only have columns 0 and 1: index 70 -> layer 1 column 6 is out of range: use 64 and 193
     let scene = SceneData { textures: { let mut t = scene.textures; t[4].pixels = vec![64, 193]; t }, ..scene };
     let quad = square(0, 0.0, 0.0, 0.0, 4000.0, [0, 0, 0, 255]);
-    let frame = FrameData { views: vec![view()], meshes: vec![FrameMesh { origin: [0.0, 0.0, 1000.0], mesh: quad, scenery: false }], ..Default::default() };
+    let frame = FrameData { views: vec![view()], meshes: vec![FrameMesh { origin: [0.0, 0.0, 1000.0], mesh: quad.into(), kept: None, scenery: false }], ..Default::default() };
     h.clear([0.0; 4]);
     h.native(&scene, &frame, 0.0);
     let c = h.colors();
@@ -1443,4 +1443,47 @@ fn lookup_filters_after_the_table() {
     let c = h.colors();
     let mid = h.color_at(&c, 32, 24);
     assert!(mid[0] > 90 && mid[0] < 150, "bilinear: between the two table colours in the middle: {mid:?}");
+}
+
+#[test]
+fn a_kept_frame_mesh_draws_as_one_uploaded_each_frame() {
+    let h = Harness::new(64, 48);
+    let scene = SceneData {
+        textures: vec![solid(4, 4, [200, 40, 40, 255]), solid(4, 4, [40, 200, 40, 255])],
+        materials: vec![Material::opaque(0), Material::opaque(1)],
+        ..Default::default()
+    };
+    let ground = |material: u32, x: f32| std::sync::Arc::new(square(material, x, 0.0, 0.0, 300.0, [128, 128, 128, 255]));
+    let (a, b) = (ground(0, 0.0), ground(1, 150.0));
+    // (the mesh, its number, the camera's place): the same mesh from two places, another, another number for the first
+    let steps = [(&a, 1, 0.0), (&a, 1, 120.0), (&b, 2, 120.0), (&b, 2, 0.0), (&a, 3, 0.0)];
+    let run = |keep: bool| -> Vec<Vec<[u8; 4]>> {
+        let mut r = NativeRenderer::new(&h.device, &h.ctx).unwrap();
+        r.upload(&scene).unwrap();
+        steps
+            .iter()
+            .map(|(mesh, id, x)| {
+                let mut v = view();
+                v.camera.pos[0] += x;
+                // a second mesh, never kept, over it
+                let small = square(1, -60.0, 60.0, -100.0, 60.0, [128, 128, 128, 255]);
+                let meshes = vec![
+                    FrameMesh { origin: [0.0, 0.0, 1000.0], mesh: (*mesh).clone(), kept: keep.then_some(*id), scenery: true },
+                    FrameMesh { origin: [0.0, 0.0, 1000.0], mesh: small.into(), kept: None, scenery: false },
+                ];
+                let frame = FrameData { views: vec![v], meshes, ..Default::default() };
+                h.clear([0.0; 4]);
+                r.begin_frame(&frame).unwrap();
+                r.draw_view(&frame, 0, &h.target(0.0), Filter::Nearest).unwrap();
+                r.unbind();
+                h.colors()
+            })
+            .collect()
+    };
+    let (kept, plain) = (run(true), run(false));
+    for (i, (k, p)) in kept.iter().zip(&plain).enumerate() {
+        assert!(k == p, "step {i}: the kept mesh's picture differs");
+    }
+    assert!(plain[0] != plain[1] && plain[1] != plain[2] && plain[2] != plain[3], "the steps show different pictures");
+    assert!(kept[0] == kept[4], "the first mesh again");
 }

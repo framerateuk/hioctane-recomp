@@ -725,6 +725,7 @@ fn main() -> ExitCode {
             sr_runtime::time::set_deterministic(true);
         }
         sr_runtime::pacing::set_game_hz(settings.game_speed);
+    sr_runtime::profile::hioctane_scene::set_view_distance(settings.view_distance);
         if let Some(script) = &args.keys {
             if let Err(e) = keyscript::spawn(script, sr_runtime::events::push_scancode) {
                 log::write(Level::Error, format_args!("--keys: {e}"));
@@ -969,6 +970,7 @@ fn main() -> ExitCode {
     sr_runtime::widescreen::MENUS_WIDE.store(settings.wide_menus, std::sync::atomic::Ordering::Relaxed);
     sr_runtime::pacing::set_rate(settings.simulation_rate);
     sr_runtime::pacing::set_game_hz(settings.game_speed);
+    sr_runtime::profile::hioctane_scene::set_view_distance(settings.view_distance);
     sr_runtime::visibility::set_mode(std::env::var("SR_VISIBILITY").ok().and_then(|v| v.parse().ok()).unwrap_or(settings.visibility));
     sr_runtime::conditions::set(std::env::var("SR_CONDITION").ok().and_then(|v| v.parse().ok()).unwrap_or(settings.conditions));
     sr_runtime::lod::set_forced(std::env::var("SR_DETAIL").map(|v| v != "0").unwrap_or(settings.max_detail));

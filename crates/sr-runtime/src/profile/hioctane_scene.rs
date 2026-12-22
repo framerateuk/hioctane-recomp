@@ -26,7 +26,7 @@
 //! `SR_HIO_CPU=DIR,FRAME[,FRAME...]` writes, at those shown frames, the game's picture and the
 //! scene drawn on the CPU with the same camera (`gameN.ppm`, `cpuN.ppm`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 use crate::Machine;
@@ -78,6 +78,13 @@ const SKY_DONE: u32 = 0x26cca;
 /// In `22060`: after a cell's objects are collected (`mov al, [esi+0Ah]`), and the next cell.
 const CELL_AT: u32 = 0x22143;
 const CELL_NEXT: u32 = 0x22208;
+/// In `26b40`: every row done, the records about to be drawn (`call 22ba0`).
+const ROWS_DONE: u32 = 0x26eff;
+const DRAW_RECORDS: u32 = 0x22ba0;
+/// `47820(first)`: a cell's objects (a list by their +6) to records, models drawn.
+const CELL_OBJECTS: u32 = 0x47820;
+/// The sprites' and shadows' fade (`456c0`): its start, its end, end - start.
+const SPR_FADE: u32 = 0x155c84;
 
 // offsets in the level
 const GRID: u32 = 0x62c8c;
@@ -88,6 +95,9 @@ const COLS: i32 = 256;
 const ROWS: i32 = 160;
 const CELL: f64 = 2048.0;
 const LIFT: f64 = 8.0;
+/// The object records in the level (55h bytes each, up to the grid).
+const OBJECTS: u32 = 0x27b2c;
+const MAX_OBJECT: u32 = (GRID - OBJECTS) / 0x55;
 /// Cells drawn around the camera's beyond the view distance.
 const MARGIN: i32 = 4;
 
@@ -147,6 +157,31 @@ fn rd8(a: u32) -> u32 {
     (unsafe { mem::rd8(a) }) as u32
 }
 
+/// The longest view distance (percent of the game's). Its arithmetic holds: an object at 48 cells is within the 64
+/// where `20ad0`'s Q14 products pass 32 bits.
+pub const MAX_VIEW_DISTANCE: u32 = 300;
+
+static VIEW_DISTANCE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(100);
+
+/// The view distance under the native view, in percent of the game's own (16 cells): 100 = as the game draws it.
+/// The world, its fade to the fog colour and the objects go out together; read at every drawn frame.
+pub fn set_view_distance(percent: u32) {
+    VIEW_DISTANCE.store(percent.clamp(100, MAX_VIEW_DISTANCE), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The setting (`SR_HIO_DISTANCE` overrides it; diagnostics: a list, `100,200,300`, in turn from frame to frame).
+fn view_distance(frame: u64) -> u32 {
+    static ENV: std::sync::OnceLock<Vec<u32>> = std::sync::OnceLock::new();
+    let env = ENV.get_or_init(|| {
+        let v = std::env::var("SR_HIO_DISTANCE").unwrap_or_default();
+        v.split(',').filter_map(|d| d.trim().parse().ok()).map(|d: u32| d.clamp(100, MAX_VIEW_DISTANCE)).collect()
+    });
+    match env.len() {
+        0 => VIEW_DISTANCE.load(std::sync::atomic::Ordering::Relaxed),
+        n => env[(frame % n as u64) as usize],
+    }
+}
+
 fn mode() -> Option<&'static str> {
     static M: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     // on unless SR_HIO_NATIVE=0 (the Deck's NATIVE switch file set it until 21 Dec 2026; Windows has no launch script)
@@ -173,8 +208,11 @@ pub fn install(m: &mut Machine) -> Result<(), String> {
         m.install_observer("hio native: a shadow record (its depth)", SHADOW_REC, shadow_rec)?;
         m.install_observer("hio native: a sprite (native, skipped under the native view)", BLIT, blit)?;
     }
+    m.install_observer("hio native: a cell's ground and blocks (skipped under the native view)", CELL_AT, cell)?;
+    if !skip() {
+        install_far_objects(m)?;
+    }
     if !fake() {
-        m.install_observer("hio native: a cell's ground and blocks (skipped under the native view)", CELL_AT, cell)?;
         if !skip() {
             crate::vga::set_underlay(underlay);
         }
@@ -263,7 +301,7 @@ fn palette(at: u32) -> Box<[u32; 256]> {
 struct ShadeView {
     matrix: [i32; 9],
     cam: [f64; 3],
-    fade: [i64; 4],
+    fade: [i32; 4],
 }
 
 struct Builder<'a> {
@@ -272,62 +310,91 @@ struct Builder<'a> {
     view: ShadeView,
     uv: &'a [[[f32; 2]; 4]],
     origin: [f64; 3],
-    /// Per tile: vertices and indices.
-    tiles: BTreeMap<u32, (Vec<Vertex>, Vec<u32>)>,
+    vertices: Vec<Vertex>,
+    /// Per tile: its indices.
+    tiles: Vec<Vec<u32>>,
     faces: u32,
+    /// The ground's corners worked out so far (each is shared by four cells): `side` x `side` from `first`.
+    corners: Vec<Option<GroundCorner>>,
+    side: i32,
+    first: (i32, i32),
 }
 
+/// A corner of the ground: its height (scene units), shade word and vertex colour there.
+#[derive(Clone, Copy)]
+struct GroundCorner {
+    y: f64,
+    shade: u32,
+    row: u8,
+}
+
+/// A quad's corner: its place about the mesh's origin and its vertex colour.
+type Corner = ([f32; 3], u8);
+
 impl Builder<'_> {
-    /// A corner's position (scene units) at block level `l` and its shade word.
-    fn corner(&self, c: i32, r: i32, l: u32) -> ([f64; 3], u32) {
-        ([CELL * c as f64, LIFT * self.lv.height(c, r) + CELL * l as f64, -CELL * r as f64], self.lv.shade(c, r))
+    /// A corner at block level `l`.
+    fn corner(&mut self, c: i32, r: i32, l: u32) -> Corner {
+        let (x, z) = (CELL * c as f64, -CELL * r as f64);
+        let k = ((r - self.first.1) * self.side + c - self.first.0) as usize;
+        let g = match self.corners[k] {
+            Some(g) => g,
+            None => {
+                let (y, shade) = (LIFT * self.lv.height(c, r), self.lv.shade(c, r));
+                let g = GroundCorner { y, shade, row: self.row([x, y, z], shade) };
+                self.corners[k] = Some(g);
+                g
+            }
+        };
+        let y = g.y + CELL * l as f64;
+        let row = if l == 0 { g.row } else { self.row([x, y, z], g.shade) };
+        let o = &self.origin;
+        ([(x - o[0]) as f32, (y - o[1]) as f32, (z - o[2]) as f32], row)
     }
 
     /// A corner's vertex colour: its shade (16.16 row of the shade table) faded with distance as `20fa0` does,
-    /// d = z + (|x| + |y|) / 4 in the view; the row x 4 in each byte (`Combine::Lookup`).
-    fn colour(&self, p: [f64; 3], shade: u32) -> [u8; 4] {
+    /// d = z + (|x| + |y|) / 4 in the view; the row x 4 (`Combine::Lookup`). (32-bit integers, as the game's: the
+    /// 64-bit ones are slow in a 32-bit program, and this is run for thousands of corners a step.)
+    fn row(&self, p: [f64; 3], shade: u32) -> u8 {
         let v = &self.view;
         let d = [p[0] - v.cam[0], p[1] - v.cam[1], p[2] - v.cam[2]];
-        let e: [f64; 3] = std::array::from_fn(|k| (0..3).map(|j| v.matrix[3 * k + j] as f64 * d[j]).sum::<f64>() / 16384.0);
-        let dist = (e[2] + (e[0].abs() + e[1].abs()) / 4.0).floor() as i64;
-        let s = shade as u16 as i16 as i64;
+        let e: [f64; 3] = std::array::from_fn(|k| (v.matrix[3 * k] as f64 * d[0] + v.matrix[3 * k + 1] as f64 * d[1] + v.matrix[3 * k + 2] as f64 * d[2]) / 16384.0);
+        let df = e[2] + (e[0].abs() + e[1].abs()) / 4.0;
+        // (floor)
+        let mut dist = df as i32;
+        if dist as f64 > df {
+            dist -= 1;
+        }
+        let s = shade as u16 as i16 as i32;
         let [near, far, to, div] = v.fade;
         let val = if dist <= near {
             s << 8
         } else if dist >= far {
             0x8000
         } else {
-            s * (to - dist) / div.max(1) + 0x8000
+            s.wrapping_mul(to - dist) / div.max(1) + 0x8000
         };
-        let r = (val >> 14).clamp(0, 255) as u8;
-        [r, r, r, 255]
+        (val >> 14).clamp(0, 255) as u8
     }
 
     /// A quad P0..P3 (the engine's order: UV rows 0..3 of `entry`), split as the engine does: odd parity along
     /// P0-P2, even along P1-P3.
-    fn quad(&mut self, cell: (i32, i32), p: [([f64; 3], u32); 4], tile: u32, entry: u32) {
+    fn quad(&mut self, cell: (i32, i32), p: [Corner; 4], tile: u32, entry: u32) {
         if tile > 255 {
             return;
         }
         let uv = self.uv[(entry as usize).min(self.uv.len() - 1)];
-        let origin = self.origin;
         let odd = (cell.0 + cell.1) & 1 == 1;
-        let cols: [[u8; 4]; 4] = std::array::from_fn(|i| self.colour(p[i].0, p[i].1));
-        let (vs, is) = self.tiles.entry(tile).or_default();
-        let base = vs.len() as u32;
-        for i in 0..4 {
-            let q = p[i].0;
-            vs.push(Vertex { pos: [(q[0] - origin[0]) as f32, (q[1] - origin[1]) as f32, (q[2] - origin[2]) as f32], normal: [0.0; 3], uv: uv[i], color: cols[i] });
-        }
+        let base = self.vertices.len() as u32;
+        self.vertices.extend((0..4).map(|i| Vertex { pos: p[i].0, normal: [0.0; 3], uv: uv[i], color: [p[i].1, p[i].1, p[i].1, 255] }));
         let tri: [u32; 6] = if odd { [0, 1, 2, 2, 3, 0] } else { [3, 0, 1, 1, 2, 3] };
-        is.extend(tri.iter().map(|&k| base + k));
+        self.tiles[tile as usize].extend(tri.map(|k| base + k));
         self.faces += 1;
     }
 
     fn cell(&mut self, c: i32, r: i32) {
         let t = self.lv.tile(c, r);
         let turn = self.lv.turn(c, r);
-        let flat = |b: &Self, l: u32| [b.corner(c, r, l), b.corner(c + 1, r, l), b.corner(c + 1, r + 1, l), b.corner(c, r + 1, l)];
+        let flat = |b: &mut Self, l: u32| [b.corner(c, r, l), b.corner(c + 1, r, l), b.corner(c + 1, r + 1, l), b.corner(c, r + 1, l)];
         if t >= 0 {
             let q = flat(self, 0);
             self.quad((c, r), q, t as u32, turn);
@@ -464,6 +531,40 @@ fn build(m: &Machine) -> Option<Built> {
     Some(Built { scene, sky_texture, models, sprites, mats, uv: uv_entries(m), summary })
 }
 
+/// Cells around the camera's always drawn (the game's 16 and the margin).
+const NEAR_CELLS: i32 = 16 + MARGIN;
+
+/// The view from above, wide enough for any screen (32:9 and some): which far cells it can hold.
+struct Cone {
+    /// The view's direction over the ground (columns, rows); None: looking straight up or down.
+    dir: Option<[f64; 2]>,
+    /// Half the width over the distance.
+    half: f64,
+}
+
+impl Cone {
+    fn new(fs: &FrameState) -> Cone {
+        // (the matrix's third row: the view's depth along the scene's x and z; z is minus the row)
+        let (x, r) = (fs.matrix[6] as f64, -(fs.matrix[8] as f64));
+        let n = x.hypot(r);
+        let half = 1.3 * (fs.size.1 as f64 / 2.0 * 32.0 / 9.0) / (fs.focal as f64).max(1.0);
+        Cone { dir: (n > 0.3 * 16384.0).then(|| [x / n, r / n]), half }
+    }
+
+    /// Whether a cell is well ahead (what is about the camera is the game's to collect).
+    fn ahead(&self, dc: i32, dr: i32) -> bool {
+        self.dir.is_some_and(|[x, r]| dc as f64 * x + dr as f64 * r > 3.0)
+    }
+
+    /// Whether a cell (columns and rows from the camera's) may be in view, within `margin` cells.
+    fn holds(&self, dc: i32, dr: i32, margin: f64) -> bool {
+        let Some([x, r]) = self.dir else { return true };
+        let (dc, dr) = (dc as f64, dr as f64);
+        let along = dc * x + dr * r;
+        along > -margin && (dr * x - dc * r).abs() <= along.max(0.0) * self.half + margin
+    }
+}
+
 /// The world as the engine has it now: the cells within `radius` of the camera's cell (columns wrap, rows outside
 /// the grid are cell 0, as the engine reads them), one range per tile.
 fn world_mesh(m: &Machine, b: &Built, fs: &FrameState, radius: i32) -> Option<(FrameMesh, u32)> {
@@ -472,22 +573,29 @@ fn world_mesh(m: &Machine, b: &Built, fs: &FrameState, radius: i32) -> Option<(F
     let (c0, r0) = ((pos[0] >> 8) as i32, (pos[1] >> 8) as i32);
     let origin = [CELL * c0 as f64, 0.0, -CELL * r0 as f64];
     let view = ShadeView { matrix: fs.matrix, cam: [8.0 * pos[0] as f64, 8.0 * pos[2] as f64, -8.0 * pos[1] as f64], fade: fs.shade_fade };
-    let mut w = Builder { m, lv: Level { base }, view, uv: &b.uv, origin, tiles: BTreeMap::new(), faces: 0 };
+    let side = 2 * radius + 2;
+    let mut w = Builder { m, lv: Level { base }, view, uv: &b.uv, origin, vertices: Vec::with_capacity(32768), tiles: vec![Vec::new(); 256], faces: 0, corners: vec![None; (side * side) as usize], side, first: (c0 - radius, r0 - radius) };
+    let cone = Cone::new(fs);
     for r in r0 - radius..=r0 + radius {
         for c in c0 - radius..=c0 + radius {
-            w.cell(c, r);
+            // (beyond the game's own distance only what the view can hold: 300 % is 6.5 times the cells)
+            if (r - r0).abs().max((c - c0).abs()) <= NEAR_CELLS || cone.holds(c - c0, r - r0, 6.0) {
+                w.cell(c, r);
+            }
         }
     }
-    let mut mesh = Mesh::default();
-    for (t, (vs, is)) in w.tiles {
-        let Some(Some(mi)) = b.mats.get(t as usize) else { continue };
-        let off = mesh.vertices.len() as u32;
-        mesh.vertices.extend_from_slice(&vs);
+    let mut mesh = Mesh { vertices: w.vertices, ..Default::default() };
+    mesh.indices.reserve(6 * w.faces as usize);
+    for (t, is) in w.tiles.iter().enumerate().filter(|(_, is)| !is.is_empty()) {
+        let Some(Some(mi)) = b.mats.get(t) else { continue };
         let s0 = mesh.indices.len() as u32;
-        mesh.indices.extend(is.iter().map(|&i| i + off));
+        mesh.indices.extend_from_slice(is);
         mesh.ranges.push(MeshRange { material: *mi, indices: s0..mesh.indices.len() as u32 });
     }
-    Some((FrameMesh { origin, mesh, scenery: true }, w.faces))
+    // (shown over every frame until the next step: the renderer keeps it)
+    static NUMBER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let kept = Some(NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+    Some((FrameMesh { origin, mesh: mesh.into(), kept, scenery: true }, w.faces))
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -836,7 +944,7 @@ impl Models {
                 mesh.ranges.push(MeshRange { material: mat, indices: s0..mesh.indices.len() as u32 });
             }
         }
-        ModelsFrame { mesh: FrameMesh { origin: self.origin, mesh, scenery: false }, objs: self.objs, shadows }
+        ModelsFrame { mesh: FrameMesh { origin: self.origin, mesh: mesh.into(), kept: None, scenery: false }, objs: self.objs, shadows }
     }
 }
 
@@ -970,6 +1078,93 @@ impl Atlas {
     }
 }
 
+/// The objects past the game's own view distance (`set_view_distance`), of the frame being drawn.
+struct Far {
+    fs: FrameState,
+    /// The view distance in cells, and in percent of the game's.
+    cells: i32,
+    distance: u32,
+    /// The first objects of the cells left to collect; None: not looked for yet.
+    lists: Option<Vec<u16>>,
+}
+
+/// The game collects objects cell by cell, in rows of at most 43 cells about the camera (its corners' buffer), so a
+/// longer view distance cannot be had from its own setting (`[a8c4c]`) past 20 cells. Instead, once its rows are
+/// done, `47820` is called for each further cell that holds objects: they become records like the rest and are drawn
+/// with them. The thunk: `push eax; call 47820; add esp, 4`, back to the hooked call (this hook again).
+fn install_far_objects(m: &mut Machine) -> Result<(), String> {
+    let site = m.img.link(ROWS_DONE);
+    let call = |from: u32, to: u32| {
+        let mut b = crate::hooks::jmp_rel32(from, to);
+        b[0] = 0xe8;
+        b
+    };
+    let at = m.arena.peek();
+    let mut code = vec![0x50];
+    code.extend(call(at + 1, m.img.link(CELL_OBJECTS)));
+    code.extend([0x83, 0xc4, 0x04]);
+    code.extend(crate::hooks::jmp_rel32(at + 9, site));
+    let collect = m.arena.emit(&code);
+    // the call the hook takes the place of, and on
+    let at = m.arena.peek();
+    let mut code = call(at, m.img.link(DRAW_RECORDS)).to_vec();
+    code.extend(crate::hooks::jmp_rel32(at + 5, site + 5));
+    let go_on = m.arena.emit(&code);
+    with_native(|n| n.thunks = (collect, go_on));
+    let expect = call(ROWS_DONE, DRAW_RECORDS);
+    m.install_hook("hio native: the rows done (objects further out)", ROWS_DONE, &expect, rows_done)
+}
+
+fn rows_done(m: &mut Machine, f: &mut HookFrame, _: u32) -> HookResult {
+    let mm: &Machine = m;
+    let (next, go_on, fade) = with_native(|n| {
+        let (collect, go_on) = n.thunks;
+        let Some(far) = n.far.as_mut() else { return (None, go_on, None) };
+        let fade = far.lists.is_none().then_some(far.distance);
+        let collected = &n.collected;
+        let next = far.lists.get_or_insert_with(|| far_lists(mm, &far.fs, far.cells, collected)).pop();
+        (next.map(|o| (collect, o)), go_on, fade)
+    });
+    // the sprites' fade moved out as the world's (all of the frame's sprites are drawn after this)
+    if let Some(distance) = fade {
+        let at = m.img.link(SPR_FADE);
+        let (a, b) = (rd(at) as i64 * distance as i64 / 100, rd(at + 4) as i64 * distance as i64 / 100);
+        for (k, v) in [a, b, b - a].into_iter().enumerate() {
+            unsafe { mem::wr32(at + 4 * k as u32, v as u32) };
+        }
+    }
+    match next {
+        Some((collect, object)) => {
+            f.eax = object as u32;
+            HookResult::Resume(collect)
+        }
+        None => HookResult::Resume(go_on),
+    }
+}
+
+/// The object lists (their first objects) of the cells within `radius` cells ahead that the game did not come to.
+fn far_lists(m: &Machine, fs: &FrameState, radius: i32, collected: &std::collections::HashSet<u32>) -> Vec<u16> {
+    let Some(base) = level_base(m) else { return Vec::new() };
+    let lv = Level { base };
+    let cone = Cone::new(fs);
+    let (c0, r0) = ((fs.pos[0] >> 8) as i32, (fs.pos[1] >> 8) as i32);
+    let mut out = Vec::new();
+    for r in (r0 - radius).max(0)..=(r0 + radius).min(ROWS - 1) {
+        for c in c0 - radius..=c0 + radius {
+            let (dc, dr) = (c - c0, r - r0);
+            if dc * dc + dr * dr > radius * radius || !cone.ahead(dc, dr) || !cone.holds(dc, dr, 2.0) {
+                continue;
+            }
+            let at = lv.cell(c, r);
+            let first = rd16(at + 6);
+            if first != 0 && first < MAX_OBJECT && !collected.contains(&at) {
+                out.push(first as u16);
+            }
+        }
+    }
+    out
+}
+
 /// A sprite record (`47ad0`) or a shadow's (`484c0`): the depth of the sprite `46220` draws for it.
 fn sprite_rec(_: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
     with_native(|n| n.sprite_rec = Some((BLIT_FROM_SPRITE, f.stack(1))));
@@ -1039,7 +1234,7 @@ struct FrameState {
     far: f32,
     fade: f32,
     /// The shade's fade (`ShadeView::fade`).
-    shade_fade: [i64; 4],
+    shade_fade: [i32; 4],
     /// The sky: texel at the view's top left, its change per pixel along x, along y; None: no sky (fog colour).
     sky: Option<[f32; 6]>,
     /// An in-between frame's camera (position as `pos`, matrix as `matrix`), in place of theirs for the view.
@@ -1092,6 +1287,11 @@ struct Native {
     world_drawn: bool,
     src_pal: u32,
     drawing: bool,
+    /// A longer view distance: the cells the game collected this frame (their addresses), what is left to collect,
+    /// the thunks (`install_far_objects`).
+    collected: std::collections::HashSet<u32>,
+    far: Option<Far>,
+    thunks: (u32, u32),
     /// The key (`KEY`, once a scene is built).
     key: Option<u8>,
     frames: u64,
@@ -1135,7 +1335,7 @@ fn palette_hash() -> u64 {
 }
 
 /// The frame's view as the engine has it at its sky (`26c6b`; `pitch`: the pitch angle, in eax there).
-fn frame_state(m: &Machine, pitch: u32) -> FrameState {
+fn frame_state(m: &Machine, pitch: u32, distance: u32) -> FrameState {
     let l = |a: u32| m.img.link(a);
     let (w, h) = (rd(l(WIDTH)), rd(l(HEIGHT)));
     let matrix: [i32; 9] = std::array::from_fn(|k| rd(l(MATRIX) + 4 * k as u32) as i32);
@@ -1151,6 +1351,14 @@ fn frame_state(m: &Machine, pitch: u32) -> FrameState {
     let fade = match rd(l(FADE)) as i32 {
         f if f > 0 && f < far => f,
         _ => far * 3 / 4,
+    };
+    // the view distance setting: the fade to the fog colour moved out with it (`26da0`: to, and div = (to - from) / 256)
+    let (fade_to, fade_div) = (rd(l(FADE_TO)) as i32, rd(l(FADE_DIV)) as i32);
+    let (far, fade, fade_to, fade_div) = if distance > 100 {
+        let k = |v: i32| (v as i64 * distance as i64 / 100) as i32;
+        (k(far), k(fade), k(fade_to), (k(fade_to) - k(fade)) >> 8)
+    } else {
+        (far, fade, fade_to, fade_div)
     };
     // 224c0: the sky picture through an affine map (16.16 texels), rolled with the view
     let sky = (rd(l(SKY_ON)) != 0 && w > 0).then(|| {
@@ -1177,7 +1385,7 @@ fn frame_state(m: &Machine, pitch: u32) -> FrameState {
         centre: [cx as f32, cy as f32],
         far: far as f32,
         fade: fade as f32,
-        shade_fade: [fade as i64, far as i64, rd(l(FADE_TO)) as i32 as i64, rd(l(FADE_DIV)) as i32 as i64],
+        shade_fade: [fade, far, fade_to, fade_div],
         sky,
         cam_f: None,
     }
@@ -1199,6 +1407,7 @@ fn sky(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
             n.drawing = false;
             n.pending = None;
             n.models = None;
+            n.far = None;
         }
         n.on
     });
@@ -1233,8 +1442,10 @@ fn sky(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
             });
         }
     }
-    let st = frame_state(m, f.eax);
-    let radius = (rd(m.img.link(VIEW_CELLS)) as i32).clamp(1, 96) + MARGIN;
+    let distance = view_distance(with_native(|n| n.frames));
+    let st = frame_state(m, f.eax, distance);
+    let cells = (rd(m.img.link(VIEW_CELLS)) as i32).clamp(1, 32) * distance as i32 / 100;
+    let radius = cells + MARGIN;
     let mm: &Machine = m;
     let native = with_native(|n| {
         let built = key.is_some() && n.built.as_ref().map(|b| b.0) == key;
@@ -1245,15 +1456,18 @@ fn sky(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
         }
         n.drawing = ready && !fake();
         if ready {
+            let t0 = std::time::Instant::now();
             let world = n.built.as_ref().and_then(|b| world_mesh(mm, &b.1, &st, radius));
             if let Some((mesh, faces)) = world {
                 if n.frames % 300 == 0 {
-                    crate::debug!("hio native: frame {}: {faces} faces, {} vertices around {:?}", n.frames, mesh.mesh.vertices.len(), st.pos);
+                    crate::debug!("hio native: frame {}: {faces} faces, {} vertices around {:?}, {distance} %, built in {:.1} ms", n.frames, mesh.mesh.vertices.len(), st.pos, t0.elapsed().as_secs_f64() * 1000.0);
                 }
                 n.pending = Some((st, vec![mesh]));
             }
             n.models = Some(Models::new(&st));
         }
+        n.collected.clear();
+        n.far = (ready && distance > 100).then(|| Far { fs: st, cells, distance, lists: None });
         n.drawing.then(|| n.key.unwrap())
     });
     let Some(k) = native else { return HookResult::Resume(tramp) };
@@ -1268,8 +1482,14 @@ fn sky(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
 }
 
 /// A cell's ground and blocks: none under the native view (its objects were collected just before).
-fn cell(m: &mut Machine, _: &mut HookFrame, tramp: u32) -> HookResult {
-    if with_native(|n| n.drawing) { HookResult::Resume(m.img.link(CELL_NEXT)) } else { HookResult::Resume(tramp) }
+fn cell(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
+    let drawing = with_native(|n| {
+        if n.far.is_some() {
+            n.collected.insert(f.esi);
+        }
+        n.drawing
+    });
+    if drawing { HookResult::Resume(m.img.link(CELL_NEXT)) } else { HookResult::Resume(tramp) }
 }
 
 fn rgb(pal: &[[u8; 3]; 256], i: u8) -> u32 {
@@ -1373,6 +1593,7 @@ fn blend(a: &Step, b: &Step, t: f64) -> Option<(FrameState, Vec<FrameMesh>)> {
     if let Some(mi) = b.models {
         let fm = &mut meshes[mi];
         let origin = fm.origin;
+        let vertices = &mut std::sync::Arc::make_mut(&mut fm.mesh).vertices;
         // each model from b back to its place at t
         for o in &b.objs {
             // the same object's same mesh; models of no known object: the nearest of the same mesh
@@ -1385,7 +1606,7 @@ fn blend(a: &Step, b: &Step, t: f64) -> Option<(FrameState, Vec<FrameMesh>)> {
                 let (j, k) = (jk / 3, jk % 3);
                 (0..3).map(|i| rt[3 * j + i] * o.rot[3 * k + i]).sum::<f64>()
             });
-            for v in &mut fm.mesh.vertices[o.verts.start as usize..o.verts.end as usize] {
+            for v in &mut vertices[o.verts.start as usize..o.verts.end as usize] {
                 let r = [0, 1, 2].map(|k| origin[k] + v.pos[k] as f64 - o.pos[k]);
                 for j in 0..3 {
                     v.pos[j] = (at[j] + d[3 * j] * r[0] + d[3 * j + 1] * r[1] + d[3 * j + 2] * r[2] - origin[j]) as f32;
@@ -1412,7 +1633,7 @@ fn blend(a: &Step, b: &Step, t: f64) -> Option<(FrameState, Vec<FrameMesh>)> {
             (b_done[i], a_done[j]) = (true, true);
             let ((verts, c), (_, p)) = (&b.shadows[i], &a.shadows[j]);
             let m = [0, 1, 2].map(|k| ((p[k] - c[k]) * (1.0 - t)) as f32);
-            for v in &mut fm.mesh.vertices[verts.start as usize..verts.end as usize] {
+            for v in &mut vertices[verts.start as usize..verts.end as usize] {
                 for k in 0..3 {
                     v.pos[k] += m[k];
                 }
@@ -1820,7 +2041,7 @@ pub fn present(_m: &Machine) {
         }
         let _ = std::fs::write(dir.join(format!("cpu{}_mid.ppm", n.shown)), &out);
     }
-    crate::info!("hio native: pictures of frame {} written (camera {:?}, matrix {:?}, focal {}, sprites {:?})", n.shown, fs.pos, fs.matrix, fs.focal, n.frame_sprites);
+    crate::info!("hio native: pictures of frame {} written (fog {}..{}, models {}, camera {:?}, matrix {:?}, focal {}, sprites {:?})", n.shown, fs.fade, fs.far, step.objs.len(), fs.pos, fs.matrix, fs.focal, n.frame_sprites);
 }
 
 fn texel(t: &TextureData, s: f32, u: f32) -> u32 {

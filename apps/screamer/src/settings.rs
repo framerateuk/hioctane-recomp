@@ -73,6 +73,8 @@ pub struct Settings {
     pub simulation_rate: u32,
     /// Hi-Octane: race steps per second (15..30; the game has no clock, its speed is its frame rate).
     pub game_speed: u32,
+    /// Hi-Octane: how far the Claude Renderer draws, percent of the game's own distance (100..300).
+    pub view_distance: u32,
     pub pad: PadSettings,
     /// CRT emulation (`[crt]`): the CRT tab's options; `crt.params` holds the chosen
     /// preset's changed parameters (filled from `crt_params` when used).
@@ -117,6 +119,7 @@ impl Default for Settings {
             conditions: 0,
             simulation_rate: 33,
             game_speed: 22,
+            view_distance: 300,
             pad: PadSettings::default(),
             crt: sr_crt::CrtSettings::default(),
             crt_favorites: Vec::new(),
@@ -307,6 +310,9 @@ impl Settings {
              interpolate = {}\n\
              ; with vsync off: at most this many frames per second (0 = no limit)\n\
              fps_cap = {}\n\
+             ; Hi-Octane: how far the Claude Renderer draws the track and what is on it, and where its fog lies,\n\
+             ; in percent of the game's own distance: 100 (as in 1995) to 300 (default)\n\
+             view_distance = {}\n\
              ; on: overlapping surfaces are resolved per pixel (depth buffer); off: the game's own\n\
              ; polygon sorting decides what is in front (as in 1997, with its occasional errors)\n\
              depth_buffer = {}\n\
@@ -398,6 +404,7 @@ impl Settings {
             on_off(self.vsync),
             on_off(self.interpolate),
             self.fps_cap,
+            self.view_distance,
             on_off(self.depth_buffer),
             on_off(self.show_fps),
             if self.max_detail { "maximum" } else { "original" },
@@ -541,6 +548,7 @@ impl Settings {
                 "graphics.fps_cap" => num(0.0, 1000.0).map(|x| s.fps_cap = x as u32).is_some(),
                 "graphics.depth_buffer" => flag().map(|b| s.depth_buffer = b).is_some(),
                 "gameplay.simulation_rate" => num(20.0, 60.0).map(|x| s.simulation_rate = x as u32).is_some(),
+                "graphics.view_distance" => num(100.0, 300.0).map(|x| s.view_distance = x as u32).is_some(),
                 "gameplay.game_speed" => num(15.0, 30.0).map(|x| s.game_speed = x as u32).is_some(),
                 "graphics.show_fps" => flag().map(|b| s.show_fps = b).is_some(),
                 "graphics.detail" => match v.to_ascii_lowercase().as_str() {
@@ -844,6 +852,10 @@ mod tests {
         // earlier versions' keys and values: no warnings
         let (s, warn) = Settings::parse("[graphics]\ndraw_distance = 150\nvisibility = everything\n");
         assert!(s.visibility == 1 && warn.is_empty(), "{warn:?}");
+        // Hi-Octane's view distance: the longest by default
+        assert_eq!(Settings::default().view_distance, 300);
+        let (s, warn) = Settings::parse("[graphics]\nview_distance = 250\n");
+        assert!(s.view_distance == 250 && warn.is_empty() && s.to_ini().contains("\nview_distance = 250\n"));
         // camera collision: on by default, a plain on / off
         assert!(Settings::default().camera_collision && Settings::default().to_ini().contains("camera_collision = on"));
         let (s, warn) = Settings::parse("[graphics]\ncamera_collision = off\n");

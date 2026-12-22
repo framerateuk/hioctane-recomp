@@ -565,18 +565,19 @@ pub struct FlatRange {
 /// different materials are duplicated); indices absolute.
 pub fn flatten_mesh(mesh: &Mesh, slot: u32, verts: &mut Vec<GpuVertex>, normals: &mut Vec<[f32; 3]>, idx: &mut Vec<u32>) -> Vec<FlatRange> {
     let mut out = Vec::with_capacity(mesh.ranges.len());
-    let mut remap: HashMap<u32, u32> = HashMap::new();
-    for r in &mesh.ranges {
-        remap.clear();
+    // per vertex: the range it was last copied for (+ 1) and where to
+    let mut remap: Vec<(u32, u32)> = vec![(0, 0); mesh.vertices.len()];
+    for (ri, r) in mesh.ranges.iter().enumerate() {
         let start = idx.len() as u32;
         for &i in mesh.indices.get(r.indices.start as usize..r.indices.end as usize).unwrap_or(&[]) {
             let Some(v) = mesh.vertices.get(i as usize) else { continue };
-            let n = *remap.entry(i).or_insert_with(|| {
+            let e = &mut remap[i as usize];
+            if e.0 != ri as u32 + 1 {
+                *e = (ri as u32 + 1, verts.len() as u32);
                 verts.push(GpuVertex { pos: v.pos, uv: v.uv, color: pack_color(v.color), slot, material: r.material });
                 normals.push(v.normal);
-                verts.len() as u32 - 1
-            });
-            idx.push(n);
+            }
+            idx.push(e.1);
         }
         let count = idx.len() as u32 - start;
         if count > 0 {

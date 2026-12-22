@@ -633,7 +633,10 @@ pub struct BackingResults {
 #[derive(Clone, Debug, Default)]
 pub struct FrameMesh {
     pub origin: [f64; 3],
-    pub mesh: Mesh,
+    pub mesh: std::sync::Arc<Mesh>,
+    /// Shown over several frames unchanged: a number of its own (never used for another mesh), under which the
+    /// renderer keeps it on the GPU while the frames after hold the same (one mesh a frame, the first).
+    pub kept: Option<u64>,
     /// Scenery built each frame (Hi-Octane's track): drawn as the static scene's surfaces are, so decals
     /// (`Layer::Decal`) are pulled over it; else a moving object's (decals tested by their own depth).
     pub scenery: bool,

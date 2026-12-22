@@ -105,6 +105,14 @@ fn hioctane_graphics(s: &Settings) -> Vec<Row> {
             matches!(s.filter, sr_render::Filter::Bilinear) as usize,
             "Claude Renderer: nearest keeps the original texels crisp at any resolution; bilinear smooths them.",
         )),
+        top(number(
+            "view_distance",
+            "Draw distance",
+            s.view_distance as i32,
+            (100, 300, 50),
+            "%",
+            "Claude Renderer: how far the track, craft and fog reach. 100% = the original game's view.",
+        )),
         section("Frame rate & VSync"),
         top(choice(
             "frame_rate",
@@ -122,7 +130,7 @@ fn hioctane_graphics(s: &Settings) -> Vec<Row> {
             "Renderer",
             &["Original (software)", "Claude Renderer"],
             s.native_renderer as usize,
-            "Original: the game's own 1995 picture (4:3, the game's steps). Claude Renderer: the world drawn from the game's data, widescreen. Applies when a race starts.",
+            "Original: the 1995 picture (4:3). Claude Renderer: widescreen, smooth. Applies when a race starts.",
         )),
     ]
 }
@@ -541,6 +549,10 @@ pub fn apply(ctx: &Context, menu: &mut Menu) {
                 s.game_speed = num(menu, id).clamp(15, 30) as u32;
                 sr_runtime::pacing::set_game_hz(s.game_speed);
             }
+            "view_distance" => {
+                s.view_distance = num(menu, id).clamp(100, 300) as u32;
+                sr_runtime::profile::hioctane_scene::set_view_distance(s.view_distance);
+            }
             "sim_rate" => {
                 s.simulation_rate = [33, 50, 25][index(menu, "sim_rate").min(2)];
                 sr_runtime::pacing::set_rate(s.simulation_rate);
@@ -583,6 +595,7 @@ mod tests {
         let m = build_for(&Settings::default(), &sr_crt::CrtLive::new(Default::default(), None), true);
         assert!(m.layout_problems().is_empty(), "{:#?}", m.layout_problems());
         assert!(matches!(m.item("game_speed").map(|i| &i.value), Some(Value::Number { value: 22, min: 15, max: 30, .. })));
+        assert!(matches!(m.item("view_distance").map(|i| &i.value), Some(Value::Number { value: 300, min: 100, max: 300, .. })));
         for (w, h, scale) in [(1280, 720, 2), (960, 720, 2), (1280, 800, 2)] {
             let l = Layout::new(&m, w, h);
             assert_eq!((l.scale, l.scrolls), (scale, false), "{w} x {h}");

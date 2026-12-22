@@ -368,6 +368,14 @@ impl DynBuf {
     }
 }
 
+/// Which buffers an item's geometry is in: the scene's, the frame's, the kept frame mesh's.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Geo {
+    Scene,
+    Frame,
+    Kept,
+}
+
 /// Per-frame state from `begin_frame`.
 #[derive(Default)]
 struct FrameState {
@@ -377,8 +385,8 @@ struct FrameState {
     groups: Vec<(u32, u32, Vec<u32>)>,
     /// Frame-space bounding sphere of each dynamic instance.
     dyn_bounds: Vec<Sphere>,
-    /// Per frame mesh: its ranges in the frame buffers and bounds (frame space).
-    frame_meshes: Vec<(Vec<FlatRange>, Sphere, bool)>,
+    /// Per frame mesh: its ranges in the frame buffers (or the kept mesh's) and bounds (frame space), scenery, geometry.
+    frame_meshes: Vec<(Vec<FlatRange>, Sphere, bool, Geo)>,
     /// Per chunk: some static instance in it is not faded out (empty = all).
     chunk_live: Vec<bool>,
     /// Static fades given this frame (0 = none: all drawn).
@@ -403,7 +411,7 @@ struct FrameState {
 struct Item {
     batch: u32,
     /// Index buffer of the frame's own geometry instead of the scene's.
-    frame_geo: bool,
+    geo: Geo,
     start: u32,
     count: u32,
     inst_start: u32,
@@ -586,6 +594,12 @@ pub struct NativeRenderer {
     frame_vb: DynBuf,
     frame_normals: DynBuf,
     frame_ib: DynBuf,
+    /// The frame mesh kept over frames (`FrameMesh::kept`): its buffers, and its number, slot, ranges and bounds
+    /// (about its origin).
+    kept_vb: DynBuf,
+    kept_normals: DynBuf,
+    kept_ib: DynBuf,
+    kept: Option<(u64, u32, Vec<FlatRange>, Sphere)>,
     frame: FrameState,
     /// The backing test (`backing.rs`) and its per-static words for the shaders.
     backing: super::backing::BackingTest,
@@ -797,6 +811,10 @@ impl NativeRenderer {
                 frame_vb: DynBuf::new(D3D11_BIND_VERTEX_BUFFER, false),
                 frame_normals: DynBuf::new(D3D11_BIND_SHADER_RESOURCE, true),
                 frame_ib: DynBuf::new(D3D11_BIND_INDEX_BUFFER, false),
+                kept_vb: DynBuf::new(D3D11_BIND_VERTEX_BUFFER, false),
+                kept_normals: DynBuf::new(D3D11_BIND_SHADER_RESOURCE, true),
+                kept_ib: DynBuf::new(D3D11_BIND_INDEX_BUFFER, false),
+                kept: None,
                 frame: FrameState::default(),
                 backing,
                 backing_buf: DynBuf::new(D3D11_BIND_SHADER_RESOURCE, true),
@@ -1165,11 +1183,29 @@ impl NativeRenderer {
         for fm in &frame.meshes {
             let slot = xforms.len() as u32;
             xforms.push(xf(&ident, rel(fm.origin), [0.0, 0.0, phase_bits(-1), f32::from_bits(255)]));
-            let ranges = prepare::flatten_mesh(&fm.mesh, slot, &mut fv, &mut fnorm, &mut fi);
-            let mut b = prepare::bounds(fm.mesh.vertices.iter().map(|v| v.pos));
             let o = rel(fm.origin);
+            // a kept mesh: uploaded once (its first frame), then only its slot's transform moves
+            let first_kept = frame_meshes.iter().all(|m: &(Vec<FlatRange>, Sphere, bool, Geo)| m.3 != Geo::Kept);
+            let (ranges, mut b, geo) = if let (Some(id), true) = (fm.kept, first_kept) {
+                if self.kept.as_ref().is_none_or(|k| (k.0, k.1) != (id, slot)) {
+                    self.kept = None;
+                    let (mut kv, mut kn, mut ki) = (Vec::new(), Vec::new(), Vec::new());
+                    let ranges = prepare::flatten_mesh(&fm.mesh, slot, &mut kv, &mut kn, &mut ki);
+                    if !ki.is_empty() {
+                        self.kept_vb.write(&self.device, &self.ctx, &kv)?;
+                        self.kept_normals.write(&self.device, &self.ctx, &kn)?;
+                        self.kept_ib.write(&self.device, &self.ctx, &ki)?;
+                    }
+                    self.kept = Some((id, slot, ranges, prepare::bounds(fm.mesh.vertices.iter().map(|v| v.pos))));
+                }
+                let k = self.kept.as_ref().unwrap();
+                (k.2.clone(), k.3, Geo::Kept)
+            } else {
+                let ranges = prepare::flatten_mesh(&fm.mesh, slot, &mut fv, &mut fnorm, &mut fi);
+                (ranges, prepare::bounds(fm.mesh.vertices.iter().map(|v| v.pos)), Geo::Frame)
+            };
             b.center = [b.center[0] + o[0], b.center[1] + o[1], b.center[2] + o[2]];
-            frame_meshes.push((ranges, b, fm.scenery));
+            frame_meshes.push((ranges, b, fm.scenery, geo));
         }
         // static fades: four per uint; chunks whose statics are all faded out are skipped
         let fades = frame.static_fade.len().min(prepare::STATIC_BIT as usize - 1);
@@ -1347,7 +1383,7 @@ impl NativeRenderer {
                     }
                     continue;
                 }
-                let it = Item { batch: r.batch, frame_geo: false, start: r.start, count: r.count, inst_start: 0, inst_count: 1, dist, order: 0, dynamic: false, reflect: false, spass: sp, place: 0 };
+                let it = Item { batch: r.batch, geo: Geo::Scene, start: r.start, count: r.count, inst_start: 0, inst_count: 1, dist, order: 0, dynamic: false, reflect: false, spass: sp, place: 0 };
                 if pass == Pass::Blended {
                     if let Some(prev) = run.take() {
                         push(&mut items, prev);
@@ -1425,7 +1461,7 @@ impl NativeRenderer {
                     let order = |j: usize| ORDER_DYN + members[j] * 64 + ri.min(63) as u32;
                     let base = Item {
                         batch,
-                        frame_geo: false,
+                        geo: Geo::Scene,
                         start: fr.start,
                         count: fr.count,
                         inst_start: first + start as u32,
@@ -1449,7 +1485,7 @@ impl NativeRenderer {
         }
         self.last.instances_visible = inst_visible;
         // the frame's own geometry
-        for (mi, (ranges, b, scenery)) in self.frame.frame_meshes.iter().enumerate() {
+        for (mi, (ranges, b, scenery, geo)) in self.frame.frame_meshes.iter().enumerate() {
             let v = to_view(b.center);
             if !prepare::sphere_visible(&setup.planes, v, b.radius) {
                 continue;
@@ -1458,7 +1494,7 @@ impl NativeRenderer {
                 let batch = sc.mat_batch[fr.material as usize];
                 let reflect = sc.mat_reflect.get(fr.material as usize).copied().unwrap_or(false);
                 let order = ORDER_FRAME + mi as u32 * 64 + ri.min(63) as u32;
-                items.push(Item { batch, frame_geo: true, start: fr.start, count: fr.count, inst_start: 0, inst_count: 1, dist: v[2], order, dynamic: !scenery, reflect, spass: 0, place: 0 });
+                items.push(Item { batch, geo: *geo, start: fr.start, count: fr.count, inst_start: 0, inst_count: 1, dist: v[2], order, dynamic: !scenery, reflect, spass: 0, place: 0 });
             }
         }
         // order: sky, opaque by state, moving instances' blended surfaces and decals as
@@ -1509,7 +1545,7 @@ impl NativeRenderer {
         self.bind_world(sc);
         let mirror = view.mirror;
         let mut cur_batch = u32::MAX;
-        let mut cur_geo: Option<bool> = None;
+        let mut cur_geo: Option<Geo> = None;
         let mut cur_depth: Option<(usize, u32)> = None;
         let mut cur_cb: Option<usize> = None;
         let mut stats = DrawStats { chunks_visible: self.last.chunks_visible, instances_visible: self.last.instances_visible, ..Default::default() };
@@ -1591,11 +1627,11 @@ impl NativeRenderer {
                 ],
                 Pass::Blended => [Some((&self.depth_test, 0, DRAW_DEFAULT)), None, None],
             };
-            if cur_geo != Some(it.frame_geo) {
-                let (vb, ib, nrm) = if it.frame_geo {
-                    (self.frame_vb.buf.clone(), self.frame_ib.buf.clone(), self.frame_normals.srv.clone())
-                } else {
-                    (Some(sc.vb.clone()), Some(sc.ib.clone()), Some(sc.normal_srv.clone()))
+            if cur_geo != Some(it.geo) {
+                let (vb, ib, nrm) = match it.geo {
+                    Geo::Frame => (self.frame_vb.buf.clone(), self.frame_ib.buf.clone(), self.frame_normals.srv.clone()),
+                    Geo::Kept => (self.kept_vb.buf.clone(), self.kept_ib.buf.clone(), self.kept_normals.srv.clone()),
+                    Geo::Scene => (Some(sc.vb.clone()), Some(sc.ib.clone()), Some(sc.normal_srv.clone())),
                 };
                 let bufs = [vb, self.inst.buf.clone()];
                 let strides = [std::mem::size_of::<GpuVertex>() as u32, 4];
@@ -1605,7 +1641,7 @@ impl NativeRenderer {
                     self.ctx.IASetIndexBuffer(ib.as_ref(), DXGI_FORMAT_R32_UINT, 0);
                     self.ctx.VSSetShaderResources(5, Some(&[nrm]));
                 }
-                cur_geo = Some(it.frame_geo);
+                cur_geo = Some(it.geo);
             }
             for (state, stencil_ref, cb) in draws.into_iter().flatten() {
                 let key = (state.as_raw() as usize, stencil_ref, cb);

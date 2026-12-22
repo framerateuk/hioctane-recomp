@@ -695,7 +695,7 @@ impl TestScene {
             }
             mesh.ranges.push(MeshRange { material, indices: 0..n });
             // vertices relative to the world's corner: small numbers, exact in f32
-            out.meshes.push(FrameMesh { origin: WORLD, mesh, scenery: false });
+            out.meshes.push(FrameMesh { origin: WORLD, mesh: mesh.into(), kept: None, scenery: false });
         }
     }
 }
