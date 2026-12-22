@@ -4,7 +4,7 @@
 the 3DFX-style makeover it never had back in the day.**
 
 <p align="center">
-  <img src="assets/hioctane/windows-ultrawide.jpg" width="100%" alt="Hi-Octane Recomp on Windows at 3840 x 1600: a missile hits on the track, the craft in the chase view">
+  <img src="assets/hioctane/windows-ultrawide.jpg" width="100%" alt="Hi-Octane Recomp on Windows at 3840 x 1600: a rival targeted ahead, explosions up the hill, the HUD spread out to the sides">
 </p>
 <p align="center"><em>On Windows at 3840 x 1600 (21:9 ultrawide).</em></p>
 
