@@ -1487,3 +1487,48 @@ fn a_kept_frame_mesh_draws_as_one_uploaded_each_frame() {
     assert!(plain[0] != plain[1] && plain[1] != plain[2] && plain[2] != plain[3], "the steps show different pictures");
     assert!(kept[0] == kept[4], "the first mesh again");
 }
+
+/// A surface evenly shaded at a whole row of the shade table shows that row alone, however it is seen: the row was
+/// the interpolated colour truncated, so a rounding error in the interpolation took pixels to the row before
+/// (Hi-Octane's shadowed ground, row 50, flickered as the camera moved on a Windows PC, 22 Dec 2026).
+#[test]
+fn lookup_keeps_a_whole_row_at_every_angle() {
+    let h = Harness::new(160, 120);
+    let tile = TextureData { width: 64, height: 64, format: TexFormat::Intensity8, pixels: vec![70; 64 * 64], mipmaps: Mipmaps::None, key: None };
+    let table = TextureData { width: 64, height: 64, format: TexFormat::Rgba8, pixels: (0..64u32 * 64).flat_map(|i| [0, 0, (i / 64) as u8 * 4, 255]).collect(), mipmaps: Mipmaps::None, key: None };
+    let scene = SceneData {
+        textures: vec![table.clone(), table.clone(), table.clone(), table, tile],
+        materials: vec![Material { combine: Combine::Lookup { table: 0 }, ..Material::opaque(4) }],
+        ..Default::default()
+    };
+    let mut r = NativeRenderer::new(&h.device, &h.ctx).unwrap();
+    r.upload(&scene).unwrap();
+    let mut wrong = std::collections::BTreeMap::new();
+    let mut seen = 0;
+    for row in [33u8, 41, 50, 57] {
+        for k in 0..24 {
+            // ground running away from the camera, turned a little more each time
+            let mut quad = square(0, 0.0, 0.0, 0.0, 2000.0, [row * 4, row * 4, row * 4, 255]);
+            let (s, c) = (0.07 * k as f32 + 0.013).sin_cos();
+            for v in &mut quad.vertices {
+                let (x, z) = (v.pos[0], v.pos[1]);
+                v.pos = [x * c - z * s, 90.0 + 3.0 * k as f32, x * s + z * c];
+            }
+            quad.indices = vec![0, 1, 2, 0, 2, 3, 0, 2, 1, 0, 3, 2];
+            quad.ranges[0].indices = 0..12;
+            let frame = FrameData { views: vec![view()], meshes: vec![FrameMesh { origin: [0.0, 0.0, 1100.0], mesh: quad.into(), kept: None, scenery: false }], ..Default::default() };
+            h.clear([1.0, 0.0, 0.0, 1.0]);
+            r.begin_frame(&frame).unwrap();
+            r.draw_view(&frame, 0, &h.target(0.0), Filter::Nearest).unwrap();
+            r.unbind();
+            for p in h.colors().iter().filter(|p| p[0] == 0) {
+                seen += 1;
+                if p[2] != row * 4 {
+                    *wrong.entry((row, p[2] / 4)).or_insert(0u32) += 1;
+                }
+            }
+        }
+    }
+    assert!(seen > 100_000, "{seen} pixels of the ground seen");
+    assert!(wrong.is_empty(), "of {seen} pixels, at (row, row shown): {wrong:?}");
+}

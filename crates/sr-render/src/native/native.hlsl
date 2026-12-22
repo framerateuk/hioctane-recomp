@@ -318,7 +318,9 @@ float4 ps_main(PsIn i) : SV_Target
             // filtered: the four nearest texels' colours (after the table), weighted by their alpha
             uint w, h, n, lv;
             tex.GetDimensions(0, w, h, n, lv);
-            uint row = min((uint)(i.color.r * (255.0 / 4.0)), h - 1);
+            // (+ 1/8: the vertices hold quarters of a row, so this reads the middle of a quarter; on its edge, where every
+            // whole row lies, the interpolation's rounding took pixels to the row before: they flickered in motion)
+            uint row = min((uint)(i.color.r * (255.0 / 4.0) + 0.125), h - 1);
             uint4 tl = asuint(m.env);
             bool lin = (misc.z & V_LINEAR) != 0 || ((misc.z & V_GAME_FILTER) != 0 && (m.flags & F_BILINEAR) != 0);
             float2 tc = i.uv * float2(w, h);
