@@ -12,7 +12,7 @@ the 3DFX-style makeover it never had back in the day.**
   <img src="assets/hioctane/deck-pack.jpg" width="49%" alt="Hi-Octane Recomp on the Steam Deck: lap 3 of 11, side by side with a rival, another craft overhead">
   <img src="assets/hioctane/deck-canyon.jpg" width="49%" alt="Hi-Octane Recomp on the Steam Deck: a target locked ahead in the canyon, smoke over the track">
 </p>
-<p align="center"><em>On the Steam Deck (1280 x 800), the Claude Renderer at 60 fps.</em></p>
+<p align="center"><em>On the Steam Deck (1280 x 800), the Modern Renderer at 60 fps.</em></p>
 
 **Hi-Octane** (Bullfrog Productions, 1995) running natively on Windows 10 / 11 and on the Steam
 Deck: no DOSBox, no emulator. The game's own code runs directly on your processor, with a modern
@@ -20,7 +20,7 @@ renderer, widescreen, 60 frames a second and controller support around it.
 
 This is a fork of [ScreamerRally-Recomp](https://github.com/Rick-Barber/ScreamerRally-Recomp),
 which does the same for Screamer Rally (1997). Hi-Octane's engine has nothing in common with
-Screamer's, so it has its own profile in the runtime, and the Claude Renderer draws its world from
+Screamer's, so it has its own profile in the runtime, and the Modern Renderer draws its world from
 the game's own track data.
 
 > [!IMPORTANT]
@@ -29,7 +29,7 @@ the game's own track data.
 
 ## What you get
 
-- **The Claude Renderer**: the track, the craft (the game's own polygon models), sprites and
+- **The Modern Renderer**: the track, the craft (the game's own polygon models), sprites and
   shadows drawn in sharp, high-resolution 3D on the GPU (Direct3D 11), with bilinear filtering.
   The game's own HUD is laid over it, spread out to the sides of a wide screen (or centred, as in 1995).
 - **Widescreen** that shows more at the sides (Hor+), at any aspect ratio.
@@ -134,7 +134,7 @@ and the PC's timers are reimplemented in Rust. Hi-Octane adds:
   (`apps/screamer/src/dosmem.rs`).
 - **Miles Sound System 3** (`crates/sr-runtime/src/miles.rs`): the library's functions
   replaced, the music's FM driver run on an emulated OPL3.
-- **The Claude Renderer for Hi-Octane** (`crates/sr-runtime/src/profile/hioctane_scene.rs`):
+- **The Modern Renderer for Hi-Octane** (`crates/sr-runtime/src/profile/hioctane_scene.rs`):
   the track, sky, craft, sprites and shadows read from the game's memory and drawn on the GPU.
   The game draws its HUD over them as before.
 - **The install done for the player** (`apps/screamer/src/hio_patch.rs`): the CD image unpacked
