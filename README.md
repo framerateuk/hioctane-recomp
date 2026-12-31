@@ -27,6 +27,19 @@ the game's own track data.
 > No game files are included. You need your own copy of Hi-Octane (the CD) and Bullfrog's
 > Revised Edition patch (`hioctanepatch.zip`, October 1995).
 
+## What this project is (and what it isn't)
+
+This project is about keeping an old game going. Hi-Octane asked a lot of the computers of its
+time: it struggled on most of them in 1995, and even the console versions ran quite slowly. The
+aim is to let it run the way it always deserved to: smoothly, on modern systems, in a way that
+suits modern screens and modern controllers and does what players expect today, so that people can
+keep playing the games they own.
+
+It **isn't** a remaster. There are no new models, no hi-res textures and no attempt to make
+everything HD or 4K. The craft, the tracks and the sound are the ones from the 1995 CD. They are
+drawn sharply, smoothly and at the shape of your screen, and the game underneath is still the
+original.
+
 ## What you get
 
 - **The Modern Renderer**: the track, the craft (the game's own polygon models), sprites and
