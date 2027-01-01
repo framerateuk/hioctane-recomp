@@ -33,10 +33,6 @@ pub fn init(path: &std::path::Path, level: Level) {
     LEVEL.store(level as u8, Ordering::Relaxed);
 }
 
-pub fn set_level(level: Level) {
-    LEVEL.store(level as u8, Ordering::Relaxed);
-}
-
 pub fn enabled(level: Level) -> bool {
     level as u8 <= LEVEL.load(Ordering::Relaxed)
 }

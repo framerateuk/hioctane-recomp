@@ -115,11 +115,6 @@ pub fn is_packed(d: &[u8]) -> bool {
     d.len() >= 18 && &d[0..3] == b"RNC"
 }
 
-/// The packed block's whole length (header and data).
-pub fn packed_len(d: &[u8]) -> Option<usize> {
-    is_packed(d).then(|| 18 + u32::from_be_bytes(d[8..12].try_into().unwrap()) as usize)
-}
-
 /// Unpack an RNC method 1 block (both CRCs checked).
 pub fn unpack(d: &[u8]) -> Result<Vec<u8>, String> {
     if !is_packed(d) {

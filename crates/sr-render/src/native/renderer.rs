@@ -15,14 +15,8 @@ use windows::core::{Interface as _, PCSTR, s};
 
 pub(crate) const SHADER: &str = include_str!("native.hlsl");
 
-/// Depth written for view depth z is `DEPTH_SCALE / z` (reversed, infinite far plane). The
-/// Glide path writes `oow * DEPTH_SCALE` for its depth-buffered 3D polygons (`voodoo.hlsl`
-/// `tex_range.z`, set from this constant in `d3d.rs`), where the game's `oow = 1 / (128 -
-/// z')` is one over its view depth w (`transforms.md` step 7). The contract's camera is the
-/// game's eye (128 units behind the view origin), so view depth z = w and both paths write
-/// the same value for the same point: hybrid frames (native world, Glide-drawn cars) share
-/// the depth buffer (verified on the GPU by `gpu_tests::glide_and_native_depth_agree`).
-/// Geometry nearer than this is clipped by the GPU.
+/// Depth written for view depth z is `DEPTH_SCALE / z` (reversed, infinite far plane). Geometry nearer than this is
+/// clipped by the GPU.
 pub const DEPTH_SCALE: f32 = 1.0 / 256.0;
 
 /// Most layers of one texture array (Direct3D 11 allows 2048).
@@ -73,20 +67,18 @@ const F_STAND: u32 = 128;
 const F_NOFOG: u32 = 256;
 /// `Combine::Lookup`: the texel is an index into the shade table layers in `env` (uint bits).
 const F_LOOKUP: u32 = 512;
-const F_BILINEAR: u32 = 1024;
 
 const V_MIRROR: u32 = 1;
 const V_FADES: u32 = 2;
 const V_BACKING: u32 = 4;
 const V_DYN_FADES: u32 = 8;
 const V_LINEAR: u32 = 16;
-const V_GAME_FILTER: u32 = 32;
 
 /// Stencil classes the opaque pass leaves per pixel (the front-most opaque surface's):
 /// statics 0, moving instances (`FrameData::dynamics`, frame meshes) `ST_DYN`, and their
 /// reflective surfaces (`TexGen::Reflection`: the game's car windows) `ST_DYN | ST_WINDOW`.
-/// Decals are pulled over statics only (over moving objects they are tested as they are,
-/// as the Glide path's decal rules); blended surfaces of moving instances (the game's car
+/// Decals are pulled over statics only (over moving objects they are tested as they are);
+/// blended surfaces of moving instances (the game's car
 /// glass, stickers and number plates, mode 6) lie over reflective surfaces of moving
 /// instances (`docs/re/native/dynamics.md`, "Depth rules").
 const ST_DYN: u32 = 0x80;
@@ -215,7 +207,6 @@ struct BatchKey {
     blend: Option<(u8, u8)>,
     cull: u8,
     wrap: (u8, u8),
-    bilinear: bool,
     /// Texture array; `u16::MAX` = none (flat colour).
     array: u16,
 }
@@ -682,7 +673,7 @@ impl NativeRenderer {
                 let d = D3D11_DEPTH_STENCIL_DESC {
                     DepthEnable: enable.into(),
                     DepthWriteMask: if write { D3D11_DEPTH_WRITE_MASK_ALL } else { D3D11_DEPTH_WRITE_MASK_ZERO },
-                    // larger is nearer (reversed depth, like the Glide path)
+                    // larger is nearer (reversed depth)
                     DepthFunc: D3D11_COMPARISON_GREATER_EQUAL,
                     ..Default::default()
                 };
@@ -830,11 +821,6 @@ impl NativeRenderer {
         }
     }
 
-    /// A scene is uploaded.
-    pub fn has_scene(&self) -> bool {
-        self.scene.is_some()
-    }
-
     /// Statistics of the uploaded scene.
     pub fn scene_stats(&self) -> Option<SceneStats> {
         self.scene.as_ref().map(|s| s.stats)
@@ -960,9 +946,6 @@ impl NativeRenderer {
             if m.combine == Combine::Replace {
                 flags |= F_REPLACE;
             }
-            if m.bilinear {
-                flags |= F_BILINEAR;
-            }
             if let Some(l) = mat_lookup[i] {
                 flags |= F_LOOKUP;
                 env = l.map(f32::from_bits);
@@ -1003,7 +986,6 @@ impl NativeRenderer {
                 blend,
                 cull: m.cull as u8,
                 wrap: (w(m.wrap[0]), w(m.wrap[1])),
-                bilinear: m.bilinear,
                 array: var.map_or(u16::MAX, |v| v.0),
             });
         }
@@ -1306,7 +1288,6 @@ impl NativeRenderer {
                     | match filter {
                         Filter::Nearest => 0,
                         Filter::Bilinear => V_LINEAR,
-                        Filter::Game => V_GAME_FILTER,
                     },
                 self.frame.fades,
             ],
@@ -1575,12 +1556,7 @@ impl NativeRenderer {
                 let key = sc.batches[it.batch as usize];
                 let blend = self.blend(key.blend)?;
                 let raster = self.raster(key.cull, mirror)?;
-                let linear = match filter {
-                    Filter::Nearest => false,
-                    Filter::Bilinear => true,
-                    Filter::Game => key.bilinear,
-                };
-                let samp = self.sampler(key.wrap.0, key.wrap.1, linear)?;
+                let samp = self.sampler(key.wrap.0, key.wrap.1, filter == Filter::Bilinear)?;
                 let srv = if key.array == u16::MAX { self.dummy_array.clone() } else { sc.arrays[key.array as usize].clone() };
                 unsafe {
                     self.ctx.OMSetBlendState(&blend, None, 0xffff_ffff);
@@ -1795,7 +1771,7 @@ impl NativeRenderer {
         Ok(())
     }
 
-    /// Unbind what the native pipeline left bound that the Glide path does not set itself.
+    /// Unbind what the pipeline left bound that the rest of the backend does not set itself.
     pub fn unbind(&self) {
         unsafe {
             self.ctx.VSSetShaderResources(0, Some(&[None, None, None, None, None, None, None, None]));

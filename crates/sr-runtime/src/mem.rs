@@ -27,7 +27,7 @@ const MEM_WRITE_WATCH: u32 = 0x0020_0000;
 /// Allocate committed, zeroed host memory for the guest. `hint` may be 0. Writes are
 /// tracked (`MEM_WRITE_WATCH`) so extra drawn frames can be undone (`interp`).
 /// Are A0000h-FFFFFh (VGA memory and real DOS memory) part of the program's own image, already read-write
-/// (`apps/screamer` src/dosmem.rs)? Then the launcher's reservations are not needed and nothing is committed there.
+/// (`apps/hioctane` src/dosmem.rs)? Then the launcher's reservations are not needed and nothing is committed there.
 static DOS_AREAS_IN_IMAGE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 pub fn set_dos_areas_in_image() {
@@ -43,20 +43,6 @@ pub fn alloc(hint: u32, size: u32, exec: bool) -> Option<u32> {
     let at = |a: u32| unsafe { VirtualAlloc(a as usize as *const _, size as usize, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, prot) };
     let p = at(hint);
     if p.is_null() { None } else { Some(p as usize as u32) }
-}
-
-/// Whether `len` bytes at `addr` are committed, readable memory (diagnostics only).
-/// The committed, readable region (start, end) that contains `addr`, if any.
-pub fn readable_region(addr: u32) -> Option<(u32, u32)> {
-    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, PAGE_GUARD, PAGE_NOACCESS, VirtualQuery};
-    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    let n = unsafe { VirtualQuery(addr as usize as *const _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>()) };
-    if n == 0 || mbi.State != MEM_COMMIT || mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD) != 0 {
-        return None;
-    }
-    let start = mbi.BaseAddress as usize;
-    let end = (start + mbi.RegionSize).min(u32::MAX as usize);
-    Some((start as u32, end as u32))
 }
 
 pub fn readable(addr: u32, len: u32) -> bool {
@@ -238,33 +224,6 @@ pub struct LoadedImage {
     pub stack_top: u32,
     /// First byte after the auto-data object (Watcom's `_end` lies inside it).
     pub data_end: u32,
-    /// Another program built from the same engine (Screamer 2's S2_3DFX.EXE): the link addresses the
-    /// runtime knows are Screamer Rally's, translated through this map (rally_lo, rally_hi, offset),
-    /// sorted. `None`: the program is Rally's own.
-    pub xlat: Option<&'static [(u32, u32, i32)]>,
-}
-
-/// Rally link address -> this program's, through a map as `LoadedImage::xlat`: inside a range, or
-/// between two with the same offset; elsewhere the nearest range below (the byte checks of hooks and
-/// patches catch a wrong guess).
-pub fn xlat_fwd(map: &[(u32, u32, i32)], a: u32) -> u32 {
-    let i = map.partition_point(|r| r.0 <= a);
-    if i == 0 {
-        return a;
-    }
-    a.wrapping_add(map[i - 1].2 as u32)
-}
-
-/// This program's link address -> Rally's (the first range that maps onto it).
-pub fn xlat_inv(map: &[(u32, u32, i32)], a: u32) -> u32 {
-    for r in map {
-        let lo = r.0.wrapping_add(r.2 as u32);
-        let hi = r.1.wrapping_add(r.2 as u32);
-        if a >= lo && a < hi {
-            return a.wrapping_sub(r.2 as u32);
-        }
-    }
-    a
 }
 
 impl LoadedImage {
@@ -304,16 +263,11 @@ impl LoadedImage {
             stack_top: at(le.stack_object, le.stack_offset),
             data_end: auto.addr + auto.size,
             objects,
-            xlat: None,
         })
     }
 
     /// Translate a link-time address (as used in reverse-engineering notes) to the loaded one.
     pub fn link(&self, link_addr: u32) -> u32 {
-        let link_addr = match self.xlat {
-            Some(map) => xlat_fwd(map, link_addr),
-            None => link_addr,
-        };
         for o in &self.objects {
             if link_addr >= o.link_base && link_addr < o.link_base + o.size {
                 return o.addr + (link_addr - o.link_base);
@@ -328,40 +282,6 @@ impl LoadedImage {
             .iter()
             .find(|o| addr >= o.addr && addr < o.addr + o.size)
             .map(|o| o.link_base + (addr - o.addr))
-            .map(|l| match self.xlat {
-                Some(map) => xlat_inv(map, l),
-                None => l,
-            })
-    }
-
-    /// Expected original bytes of an instruction as stored at link time, with its absolute
-    /// displacement / immediate relocated if it points into the image (as DOS/4GW's fixups
-    /// would have done). Exact: only the instruction's real constant fields are touched.
-    pub fn relocate_expected(&self, link_addr: u32, link_bytes: &[u8]) -> Vec<u8> {
-        use iced_x86::{Decoder, DecoderOptions};
-        let mut out = link_bytes.to_vec();
-        let mut decoder = Decoder::with_ip(32, link_bytes, link_addr as u64, DecoderOptions::NONE);
-        let ins = decoder.decode();
-        let offs = decoder.get_constant_offsets(&ins);
-        let mut fix = |off: usize, size: usize| {
-            if size == 4 && off + 4 <= out.len() {
-                let v = u32::from_le_bytes(out[off..off + 4].try_into().unwrap());
-                let v = match self.xlat {
-                    Some(map) if self.objects.iter().any(|o| v >= o.link_base && v < o.link_base + o.size) => xlat_fwd(map, v),
-                    _ => v,
-                };
-                if let Some(o) = self.objects.iter().find(|o| v >= o.link_base && v < o.link_base + o.size) {
-                    out[off..off + 4].copy_from_slice(&(o.addr + (v - o.link_base)).to_le_bytes());
-                }
-            }
-        };
-        if offs.has_displacement() {
-            fix(offs.displacement_offset(), offs.displacement_size());
-        }
-        if offs.has_immediate() {
-            fix(offs.immediate_offset(), offs.immediate_size());
-        }
-        out
     }
 
     pub fn is_code(&self, addr: u32) -> bool {
@@ -377,7 +297,7 @@ impl LoadedImage {
 ///
 /// Preferred: **real** conventional memory. The launcher starts the game process suspended
 /// and reserves linear 0C0000h-0FFFFFh before Windows' loader fills the bottom megabyte
-/// (see `apps/screamer`), so DOS blocks get their true linear address `segment * 16` and
+/// (see `apps/hioctane`), so DOS blocks get their true linear address `segment * 16` and
 /// the game's flat accesses to them run natively.
 ///
 /// Fallback (and always for the IVT/BIOS data area at 0000h-05FFh): *virtual* blocks whose
@@ -419,10 +339,6 @@ pub mod lowmem {
     impl LowMem {
         pub fn enable_real(&mut self) {
             self.real_free = Some(vec![(REAL_BASE >> 4, (REAL_END - REAL_BASE) >> 4)]);
-        }
-
-        pub fn is_real(&self) -> bool {
-            self.real_free.is_some()
         }
 
         /// Allocate `paras` paragraphs. Returns (segment, host address).
@@ -504,8 +420,5 @@ pub mod lowmem {
             (off < size).then_some(host + off)
         }
 
-        pub fn host_of_segment(&self, seg: u16) -> Option<u32> {
-            self.blocks.get(&seg).map(|b| b.0)
-        }
     }
 }

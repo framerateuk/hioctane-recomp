@@ -94,6 +94,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 
 [[package]]
+name = "hioctane"
+version = "0.3.0"
+dependencies = [
+ "sr-audio",
+ "sr-crt",
+ "sr-disc",
+ "sr-input",
+ "sr-render",
+ "sr-runtime",
+ "windows-sys",
+ "zip",
+]
+
+[[package]]
 name = "iced-x86"
 version = "1.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -159,23 +173,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "screamer"
-version = "0.1.1"
-dependencies = [
- "sr-audio",
- "sr-crt",
- "sr-disc",
- "sr-input",
- "sr-render",
- "sr-runtime",
- "sr-viseditor",
- "windows",
- "windows-numerics",
- "windows-sys",
- "zip",
-]
-
-[[package]]
 name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -189,43 +186,43 @@ checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
 
 [[package]]
 name = "sr-audio"
-version = "0.1.1"
+version = "0.3.0"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "sr-crt"
-version = "0.1.1"
+version = "0.3.0"
 dependencies = [
  "windows",
 ]
 
 [[package]]
 name = "sr-disc"
-version = "0.1.1"
+version = "0.3.0"
 
 [[package]]
 name = "sr-input"
-version = "0.1.1"
+version = "0.3.0"
 dependencies = [
  "windows-sys",
 ]
 
 [[package]]
 name = "sr-le"
-version = "0.1.1"
+version = "0.3.0"
 
 [[package]]
 name = "sr-miles"
-version = "0.1.1"
+version = "0.3.0"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "sr-render"
-version = "0.1.1"
+version = "0.3.0"
 dependencies = [
  "sr-crt",
  "sr-runtime",
@@ -235,12 +232,11 @@ dependencies = [
 
 [[package]]
 name = "sr-runtime"
-version = "0.1.1"
+version = "0.3.0"
 dependencies = [
  "iced-x86",
  "sr-audio",
  "sr-disc",
- "sr-input",
  "sr-le",
  "sr-miles",
  "sr-scene",
@@ -249,20 +245,11 @@ dependencies = [
 
 [[package]]
 name = "sr-scene"
-version = "0.1.1"
-
-[[package]]
-name = "sr-viseditor"
-version = "0.1.1"
-dependencies = [
- "sr-render",
- "sr-runtime",
- "windows",
-]
+version = "0.3.0"
 
 [[package]]
 name = "srtool"
-version = "0.1.1"
+version = "0.3.0"
 dependencies = [
  "iced-x86",
  "sr-crt",

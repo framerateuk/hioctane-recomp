@@ -143,15 +143,6 @@ unsafe extern "system" fn veh(ep: *mut EXCEPTION_POINTERS) -> i32 {
         crate::guest::guest_fs_loaded(ctx.SegFs as u16);
         ctx.SegFs = teb;
     }
-    if m.step_trace.as_ref().is_some_and(|t| t.active) {
-        if rec.ExceptionCode == EXCEPTION_SINGLE_STEP || rec.ExceptionCode == 0x4000_001e {
-            return step_trace(m, ctx);
-        }
-        static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20 {
-            crate::info!("while tracing: exception {:#x} at {}", rec.ExceptionCode, m.where_(eip));
-        }
-    }
     if !(m.img.contains(eip) || m.arena.contains(eip)) {
         // Not guest code. Frame-based handlers are skipped while ESP is on the guest stack,
         // so report host faults here before passing them on.
@@ -166,7 +157,7 @@ unsafe extern "system" fn veh(ep: *mut EXCEPTION_POINTERS) -> i32 {
     m.stats.traps += 1;
     *m.stats.sites.entry(eip).or_default() += 1;
     if rec.ExceptionCode == EXCEPTION_SINGLE_STEP {
-        return step_trace(m, ctx);
+        return EXCEPTION_CONTINUE_SEARCH;
     }
     let r = match rec.ExceptionCode {
         EXCEPTION_ACCESS_VIOLATION | EXCEPTION_PRIV_INSTRUCTION | EXCEPTION_ILLEGAL_INSTRUCTION => handle(m, ctx, rec),
@@ -174,10 +165,6 @@ unsafe extern "system" fn veh(ep: *mut EXCEPTION_POINTERS) -> i32 {
             // a jump into an instruction that was moved into a translation stub
             ctx.Eip = m.segjit.redirect[&eip];
             Ok(())
-        }
-        EXCEPTION_BREAKPOINT if m.seg_sites.contains_key(&eip) => {
-            step_trace_maybe_start(m, ctx);
-            segment_site(m, ctx)
         }
         EXCEPTION_BREAKPOINT => Err("guest reached a poisoned (hooked) byte or int3".into()),
         EXCEPTION_INT_DIVIDE_BY_ZERO => Err("guest divide error".into()),
@@ -189,7 +176,7 @@ unsafe extern "system" fn veh(ep: *mut EXCEPTION_POINTERS) -> i32 {
     }
 }
 
-/// `SR_SEG_TRACE=n`: log the first n segment events after frame 200.
+/// `SR_SEG_TRACE=n`: log the first n segment events.
 fn seg_trace_on() -> bool {
     use std::sync::atomic::{AtomicI64, Ordering};
     static LEFT: AtomicI64 = AtomicI64::new(-1);
@@ -198,192 +185,7 @@ fn seg_trace_on() -> bool {
         left = std::env::var("SR_SEG_TRACE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
         LEFT.store(left, Ordering::Relaxed);
     }
-    let frames = crate::try_machine().and_then(|m| m.glide.as_ref().map(|g| g.frames)).unwrap_or(0);
-    left > 0 && frames >= 200 && LEFT.fetch_sub(1, Ordering::Relaxed) > 0
-}
-
-/// Diagnostic execution tracer (`SR_STEP_TRACE=<steps>`): starting at the first patched
-/// segment site after frame 100, single-step the guest and record every executed image
-/// address; the set is written to `logs/executed.txt` at exit. Used to build exact patch
-/// lists for the hand-written asm modules (code vs. data cannot be told apart statically).
-pub struct StepTrace {
-    pub budget: u64,
-    pub active: bool,
-    pub seen: std::collections::BTreeSet<u32>,
-}
-
-const TF: u32 = 0x100;
-
-fn step_trace_maybe_start(m: &mut Machine, ctx: &mut CONTEXT) {
-    let frames = m.glide.as_ref().map_or(0, |g| g.frames);
-    if let Some(t) = &mut m.step_trace {
-        if !t.active && t.budget > 0 && frames >= 100 {
-            t.active = true;
-            crate::info!("step trace started at frame {frames}");
-            ctx.EFlags |= TF;
-        }
-    }
-}
-
-fn step_trace(m: &mut Machine, ctx: &mut CONTEXT) -> i32 {
-    let Some(t) = &mut m.step_trace else { return EXCEPTION_CONTINUE_SEARCH };
-    if !t.active {
-        ctx.EFlags &= !TF;
-        return EXCEPTION_CONTINUE_EXECUTION;
-    }
-    if let Some(l) = m.img.to_link(ctx.Eip) {
-        t.seen.insert(l);
-    }
-    t.budget = t.budget.saturating_sub(1);
-    if t.budget == 0 {
-        t.active = false;
-        ctx.EFlags &= !TF;
-        crate::info!("step trace finished: {} distinct addresses", t.seen.len());
-    } else {
-        ctx.EFlags |= TF;
-    }
-    EXCEPTION_CONTINUE_EXECUTION
-}
-
-/// A patched segment-override instruction (`fs:`/`gs:`/`es:` with an emulated selector):
-/// re-execute the original instruction at its real linear address
-/// (virtual segment base + offset).
-fn segment_site(m: &mut Machine, ctx: &mut CONTEXT) -> Result<(), String> {
-    let eip = ctx.Eip;
-    if let Some(stub) = crate::segjit::translate(m, eip) {
-        ctx.Eip = stub;
-        return Ok(());
-    }
-    let orig = m.seg_sites[&eip];
-    let ins = Decoder::with_ip(32, &orig, eip as u64, DecoderOptions::NONE).decode();
-    if ins.is_invalid() {
-        return Err("undecodable segment site".into());
-    }
-    m.stats.seg_site_hits += 1;
-    let next = eip + ins.len() as u32;
-    if sreg_instruction(m, ctx, &ins, next)? {
-        return Ok(());
-    }
-    if seg_trace_on() {
-        crate::info!("SEG site {} fs={:#x} gs={:#x} es={:#x}", m.where_(eip), m.sel.base(Seg::Fs), m.sel.base(Seg::Gs), m.sel.base(Seg::Es));
-    }
-    reexecute_low(m, ctx, &ins, eip, next)
-}
-
-/// Emulate a segment-register save, restore or read with the *virtual* selector values,
-/// so code that saves an emulated selector and restores it later (push fs ... pop fs)
-/// leaves the virtual state exactly as the CPU's registers would be. Returns false if `ins`
-/// is not such an instruction.
-fn sreg_instruction(m: &mut Machine, ctx: &mut CONTEXT, ins: &Instruction, next: u32) -> Result<bool, String> {
-    let op_seg = |i: u32| if ins.op_kind(i) == OpKind::Register { seg_of(ins.op_register(i)) } else { None };
-    match ins.mnemonic() {
-        Mnemonic::Push => {
-            let Some(seg) = op_seg(0) else { return Ok(false) };
-            let sel = m.sel.virt_sel(seg) as u32;
-            let size = ins.stack_pointer_increment().unsigned_abs();
-            ctx.Esp = ctx.Esp.wrapping_sub(size);
-            unsafe {
-                if size == 2 {
-                    mem::wr16(ctx.Esp, sel as u16)
-                } else {
-                    mem::wr32(ctx.Esp, sel)
-                }
-            };
-        }
-        Mnemonic::Pop => {
-            let Some(seg) = op_seg(0) else { return Ok(false) };
-            let sel = unsafe { mem::rd16(ctx.Esp) };
-            ctx.Esp = ctx.Esp.wrapping_add(ins.stack_pointer_increment() as u32);
-            m.sel.load(seg, sel).map_err(|e| format!("{e} (pop at {})", m.where_(ctx.Eip)))?;
-            set_real_seg(ctx, seg);
-        }
-        Mnemonic::Mov if op_seg(0).is_some() => {
-            let seg = op_seg(0).unwrap();
-            let sel = match ins.op1_kind() {
-                OpKind::Register => reg_value(ctx, ins.op1_register()).ok_or("bad selector source")? as u16,
-                _ => {
-                    let a = operand_address(m, ctx, ins, 1).ok_or("bad selector address")?;
-                    unsafe { mem::rd16(a) }
-                }
-            };
-            m.sel.load(seg, sel).map_err(|e| format!("{e} (mov at {})", m.where_(ctx.Eip)))?;
-            set_real_seg(ctx, seg);
-            if seg_trace_on() {
-                crate::info!("SEG load {} <- {sel:#06x} base {:#x} at {}", seg.name(), m.sel.base(seg), m.where_(ctx.Eip));
-            }
-        }
-        Mnemonic::Mov if op_seg(1).is_some() => {
-            let sel = m.sel.virt_sel(op_seg(1).unwrap());
-            match ins.op0_kind() {
-                OpKind::Register => {
-                    let r = ins.op0_register();
-                    // a 32-bit destination receives the zero-extended selector
-                    let v = if r32_of(r).is_some_and(|x| x.1 == 4) { sel as u32 } else { sel as u32 };
-                    write_reg(ctx, r, v)?;
-                }
-                _ => {
-                    let a = operand_address(m, ctx, ins, 0).ok_or("bad selector store address")?;
-                    unsafe { mem::wr16(a, sel) };
-                }
-            }
-        }
-        _ => return Ok(false),
-    }
-    ctx.Eip = next;
-    Ok(true)
-}
-
-impl Machine {
-    /// Make the instruction at `link_addr` (which must start with a segment-override prefix)
-    /// trap on every execution, so it is completed with the emulated segment's base.
-    pub fn patch_segment_site(&mut self, link_addr: u32, expect: &[u8]) -> Result<(), String> {
-        let addr = self.img.link(link_addr);
-        let actual = unsafe { mem::slice(addr, expect.len() as u32) };
-        if actual != expect && actual != self.img.relocate_expected(link_addr, expect).as_slice() {
-            return self.refuse(format!("segment site {link_addr:#x}: original bytes differ ({})", crate::hooks::hex(actual)));
-        }
-        let mut orig = [0u8; 16];
-        orig.copy_from_slice(unsafe { mem::slice(addr, 16) });
-        self.seg_sites.insert(addr, orig);
-        unsafe { mem::wr8(addr, 0xcc) };
-        Ok(())
-    }
-}
-
-/// Would the instruction at `ctx.Eip` raise one of the traps this layer handles?
-///
-/// Used by the interrupt injector on a suspended thread: if the guest stopped on such an
-/// instruction, the exception may already be in flight inside Windows, and changing the
-/// thread context then would corrupt it. Must not allocate.
-pub fn would_trap(ctx: &CONTEXT) -> bool {
-    let ins = decode(ctx.Eip);
-    if ins.is_invalid() {
-        return true;
-    }
-    match ins.mnemonic() {
-        Mnemonic::Int | Mnemonic::Int1 | Mnemonic::Int3 | Mnemonic::Into | Mnemonic::In | Mnemonic::Out | Mnemonic::Insb
-        | Mnemonic::Insw | Mnemonic::Insd | Mnemonic::Outsb | Mnemonic::Outsw | Mnemonic::Outsd | Mnemonic::Cli
-        | Mnemonic::Sti | Mnemonic::Hlt | Mnemonic::Lds | Mnemonic::Les | Mnemonic::Lfs | Mnemonic::Lgs | Mnemonic::Lss
-        | Mnemonic::Iretd | Mnemonic::Iret => return true,
-        _ => {}
-    }
-    if segment_load_target(&ins).is_some() {
-        return true;
-    }
-    for op in 0..ins.op_count() {
-        let kind = ins.op_kind(op);
-        let is_mem = matches!(
-            kind,
-            OpKind::Memory | OpKind::MemorySegSI | OpKind::MemorySegESI | OpKind::MemorySegDI | OpKind::MemorySegEDI | OpKind::MemoryESDI | OpKind::MemoryESEDI
-        );
-        if is_mem {
-            let addr = ins.virtual_address(op, 0, |reg, _, _| if seg_of(reg).is_some() { Some(0) } else { reg_value(ctx, reg).map(|v| v as u64) });
-            if addr.is_none_or(|a| a < 0x10000) {
-                return true;
-            }
-        }
-    }
-    false
+    left > 0 && LEFT.fetch_sub(1, Ordering::Relaxed) > 0
 }
 
 pub fn decode(addr: u32) -> Instruction {

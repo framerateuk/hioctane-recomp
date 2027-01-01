@@ -1,6 +1,6 @@
 //! Stage 4: Hi-Octane's world for the native renderer (`sr_scene`), read from the game's memory.
 //!
-//! The engine is Magic Carpet's (Retrodeck `games/windows/Hi Octane Recomp/PLAN.md`, "Stage 3 survey"). The level
+//! The engine is Magic Carpet's (Bullfrog, 1994). The level
 //! (`[b92f8]`) holds a grid of 256 columns x 160 rows of 12-byte cells at +62C8Ch: +0 the shade of the cell's corner
 //! (8.8: level 32 is the texel as it is, lower levels go toward the fog colour, higher ones toward black, through the
 //! shade table at `155cf8`), +2 the corner's height, +4 the cell's tile (`[dc660 + 4 n]`: 64 x 64 texels, rows of 256
@@ -20,7 +20,7 @@
 //! to (point - camera) (camera words at `1183e8`: x, y, height), projected by the focal length `[a8c50]` about the
 //! view's centre with y up.
 //!
-//! `SR_HIO_NATIVE=1`: the world through the native renderer, the game's picture (cars, effects, HUD) over it: the
+//! Unless `SR_HIO_NATIVE=0`: the world through the native renderer, the game's picture (cars, effects, HUD) over it: the
 //! game fills its view with a key index where it would draw its sky and skips every cell's ground and blocks (its
 //! objects are still collected and drawn). `SR_HIO_NATIVE=fake` (diagnostics, headless): the game draws as usual;
 //! `SR_HIO_CPU=DIR,FRAME[,FRAME...]` writes, at those shown frames, the game's picture and the
@@ -28,13 +28,14 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use crate::Machine;
 use crate::cpu::HookFrame;
 use crate::hooks::HookResult;
 use crate::mem;
 use crate::miles;
-use crate::native::scene::{Blend, Camera, Combine, Fog, FrameData, FrameMesh, Cull, Layer, Material, Mesh, MeshRange, Mipmaps, Projection, SceneData, Sky, TexFormat, TextureData, Transparency, Vertex, View, Wrap};
+use sr_scene::{Blend, Camera, Combine, Fog, FrameData, FrameMesh, Cull, Layer, Material, Mesh, MeshRange, Mipmaps, Projection, SceneData, Sky, TexFormat, TextureData, Transparency, Vertex, View, Wrap};
 
 // link addresses
 const LEVEL: u32 = 0xb92f8;
@@ -184,7 +185,7 @@ fn view_distance(frame: u64) -> u32 {
 
 fn mode() -> Option<&'static str> {
     static M: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    // on unless SR_HIO_NATIVE=0 (the Deck's NATIVE switch file set it until 21 Dec 2026; Windows has no launch script)
+    // on unless SR_HIO_NATIVE=0
     M.get_or_init(|| Some(std::env::var("SR_HIO_NATIVE").unwrap_or_else(|_| "1".into())).filter(|v| v != "0")).as_deref()
 }
 fn fake() -> bool {
@@ -1024,8 +1025,8 @@ struct Atlas {
 impl Atlas {
     /// The changes since the last frame, as texture updates of `tex` (the rectangles written; all of it after a
     /// reset or when there are many).
-    fn take_updates(&mut self, tex: u32) -> Vec<crate::native::scene::TextureUpdate> {
-        use crate::native::scene::TextureUpdate;
+    fn take_updates(&mut self, tex: u32) -> Vec<sr_scene::TextureUpdate> {
+        use sr_scene::TextureUpdate;
         let rects = std::mem::take(&mut self.dirty);
         if std::mem::take(&mut self.whole) || rects.len() > 32 {
             return vec![TextureUpdate { texture: tex, rect: None, pixels: self.pixels.clone() }];
@@ -1394,6 +1395,25 @@ fn frame_state(m: &Machine, pitch: u32, distance: u32) -> FrameState {
     }
 }
 
+/// The Modern Renderer is asked for (settings).
+static REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Ask for the Modern Renderer (settings; `SR_NATIVE` overrides). Takes effect at the next race.
+pub fn set_requested(modern: bool) {
+    REQUESTED.store(modern, Relaxed);
+}
+
+/// The Modern Renderer is asked for (`SR_NATIVE=1` / `0` override the setting).
+fn requested() -> bool {
+    static ENV: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let env = *ENV.get_or_init(|| match std::env::var("SR_NATIVE").ok().as_deref().map(str::trim) {
+        Some("1") => Some(true),
+        Some("0") => Some(false),
+        _ => None,
+    });
+    env.unwrap_or(REQUESTED.load(Relaxed))
+}
+
 /// The sky's test in `26b40`: decide whether this frame's world is native, keep its view; under the native view
 /// the view is filled with the key instead of the sky (only what the game draws over it then covers the native
 /// picture). The scene of a new track is built at its first picture from the game's palette (the race starts
@@ -1402,7 +1422,7 @@ fn sky(m: &mut Machine, f: &mut HookFrame, tramp: u32) -> HookResult {
     // the renderer setting (Graphics, "Renderer"), read when a race starts
     let on = with_native(|n| {
         if n.last_world.is_none_or(|l| n.shown.wrapping_sub(l) > 30) {
-            n.on = fake() || skip() || crate::native::frame::requested();
+            n.on = fake() || skip() || requested();
             crate::info!("hio native: race start, {}", if n.on { "Modern Renderer" } else { "original software renderer" });
         }
         n.last_world = Some(n.shown);
@@ -1512,6 +1532,17 @@ pub fn set_step_at(at: std::time::Instant) {
     *STEP_AT.lock().unwrap() = Some(at);
 }
 
+/// The game stood still for `held`: the steps shown last are as recent as they were.
+pub fn skip_time(held: std::time::Duration) {
+    with_native(|n| move_steps(&mut n.history, held));
+}
+
+fn move_steps(history: &mut std::collections::VecDeque<Step>, held: std::time::Duration) {
+    for s in history.iter_mut() {
+        s.at += held;
+    }
+}
+
 /// The picture about to be shown has a new native world (a race under the native view): the 60 fps frames apply.
 pub fn smooth_active() -> bool {
     NATIVE.lock().unwrap().as_ref().is_some_and(|n| n.drawing && n.pending.is_some() && n.uploaded.is_some() && n.key.is_some())
@@ -1541,7 +1572,7 @@ fn in_between(history: &std::collections::VecDeque<Step>, at: std::time::Instant
 /// time past the newest step's). Forgotten slowly (0.6 ms a second) while within 2 ms of the most seen in the last
 /// second or two (the steps and the refreshes beat: a lag forgotten faster comes back each beat as a jump back);
 /// faster (18 ms a second) after a hitch.
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct Lag {
     lag: f64,
     /// The most seen in this window and the last (windows of a second).
@@ -1888,10 +1919,12 @@ fn frame_data(fs: &FrameState, meshes: Vec<FrameMesh>, sky_tex: Option<u32>, dac
 
 /// At every shown picture (`vga::frame`): upload a new scene, choose the key, draw the native view of the frame
 /// the picture shows (or the last, when a picture without a new world still shows the key).
-fn underlay(b: &mut dyn crate::glide::Backend, size: (u32, u32), pixels: &mut [u8]) -> Option<u8> {
+fn underlay(b: &mut dyn crate::backend::Backend, size: (u32, u32), pixels: &mut [u8]) -> Option<u8> {
     let mut g = NATIVE.lock().unwrap();
     let n = g.get_or_insert_with(Native::default);
-    n.shown += 1;
+    // (the same moment again, while the game stands still, is no new picture)
+    let again = crate::vga::standing_still();
+    n.shown += !again as u64;
     // the original renderer this race: the game's own picture alone
     if !n.on {
         n.world_drawn = false;
@@ -1909,7 +1942,7 @@ fn underlay(b: &mut dyn crate::glide::Backend, size: (u32, u32), pixels: &mut [u
     }
     if let Some((key, built)) = &n.built {
         if n.uploaded != Some(*key) && !n.failed {
-            match b.native_scene(&built.scene) {
+            match b.scene(&built.scene) {
                 Ok(()) => {
                     n.uploaded = Some(*key);
                 }
@@ -1932,7 +1965,13 @@ fn underlay(b: &mut dyn crate::glide::Backend, size: (u32, u32), pixels: &mut [u
         let newest = n.history.back().unwrap();
         if crate::interp::enabled() {
             let at = crate::vga::show_at();
-            if let Some((fs, meshes, t, w)) = in_between(&n.history, at, &mut n.lag) {
+            // (nor does the lag change)
+            let mut lag = n.lag;
+            let between = in_between(&n.history, at, &mut lag);
+            if !again {
+                n.lag = lag;
+            }
+            if let Some((fs, meshes, t, w)) = between {
                 blend_log(Some(t));
                 blended = Some(Some((t, w)));
                 return (fs, meshes);
@@ -1965,7 +2004,7 @@ fn underlay(b: &mut dyn crate::glide::Backend, size: (u32, u32), pixels: &mut [u
             }
         }
     }
-    if let Err(e) = b.native_frame(&fd).and_then(|_| b.native_view(&fd, 0).map(|_| ())) {
+    if let Err(e) = b.view(&fd) {
         crate::warn!("hio native: {e}");
         return None;
     }

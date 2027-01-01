@@ -1,40 +1,25 @@
-//! A "next camera" control on top of the game's own view keys (STRT3FX).
-//!
-//! The game selects player 1's race camera directly with F1 .. F4 (and player 2's in split
-//! screen with F5 .. F8): the routine at 23aa8 scans the function keys and sets the view's
-//! camera mode, [player view + AE4h] (docs/re/strt3fx.md, "Cameras"): F1 -> 2 (bumper),
-//! F2 -> 4, F3 -> 6, F4 -> 3 (chase views from near to far). F9 sets mode 1 only when a
-//! game flag allows it (not in a normal race). This module tells which F key gives the view
-//! after the current one, so one key or controller button can step through the four.
+//! A "next view" control on top of the game's own view keys: keys 1-4 queue the command "set view" (type 1Eh, `36373`),
+//! which writes 0-3 to the word at +929h of the player's craft record (`[B92F8h] + 226E4h + 958h * player`). No key of
+//! the game's steps through them.
+
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use crate::mem;
-use std::sync::atomic::{AtomicU32, Ordering};
 
-/// Player view pointers (one per player, 1296BCh in the image).
-const PLAYER_VIEWS: u32 = 0x1296bc;
-/// Camera mode in a player view.
-const MODE: u32 = 0xae4;
-/// The four views in order: (camera mode, F key scancode).
-const VIEWS: [(u32, u8); 4] = [(2, 0x3b), (4, 0x3c), (6, 0x3d), (3, 0x3e)];
+/// The race records' pointer (B92F8h) and the local player's number (BBC8Eh), run-time addresses (0 until the game is
+/// loaded).
+static RACE: AtomicU32 = AtomicU32::new(0);
+static PLAYER: AtomicU32 = AtomicU32::new(0);
 
-/// Run-time address of the player view table (0 until the game is loaded).
-static TABLE: AtomicU32 = AtomicU32::new(0);
-
-/// Hi-Octane: the race records' pointer (B92F8h) and the local player's number (BBC8Eh), run-time addresses.
-static HIO_RACE: AtomicU32 = AtomicU32::new(0);
-static HIO_PLAYER: AtomicU32 = AtomicU32::new(0);
-
-/// Hi-Octane's views: keys 1-4 queue the command "set view" (type 1Eh, `36373`), which writes 0-3 to the word at
-/// +929h of the player's craft record (`[B92F8h] + 226E4h + 958h * player`). No key steps through them.
-pub fn install_hioctane(m: &crate::Machine) {
-    HIO_RACE.store(m.img.link(0xb92f8), Ordering::Relaxed);
-    HIO_PLAYER.store(m.img.link(0xbbc8e), Ordering::Relaxed);
+pub fn install(m: &crate::Machine) {
+    RACE.store(m.img.link(0xb92f8), Relaxed);
+    PLAYER.store(m.img.link(0xbbc8e), Relaxed);
 }
 
-/// Hi-Octane: the key (scancode of 1-4) that selects the view after the player's current one (the cockpit, then
-/// the chase cameras near to far, round again); None when the game is not loaded.
-pub fn hioctane_next_view_key() -> Option<u8> {
-    let (race, player) = (HIO_RACE.load(Ordering::Relaxed), HIO_PLAYER.load(Ordering::Relaxed));
+/// The key (scancode of 1-4) that selects the view after the player's current one (the cockpit, then the chase cameras
+/// near to far, round again); None when no race is on. Any thread.
+pub fn next_view_key() -> Option<u8> {
+    let (race, player) = (RACE.load(Relaxed), PLAYER.load(Relaxed));
     if race == 0 || !crate::profile::hioctane::in_race() || !mem::readable(race, 4) || !mem::readable(player, 4) {
         return None;
     }
@@ -49,24 +34,4 @@ pub fn hioctane_next_view_key() -> Option<u8> {
     }
     let view = unsafe { std::ptr::read_unaligned(at as usize as *const u16) } as u8;
     Some(0x02 + if view < 3 { view + 1 } else { 0 })
-}
-
-pub fn install(m: &crate::Machine) {
-    TABLE.store(m.img.link(PLAYER_VIEWS), Ordering::Relaxed);
-}
-
-/// The F key (scancode) that selects the view after player 1's current one; None when no
-/// race view is known. Reads one dword of guest memory (any thread).
-pub fn next_view_key() -> Option<u8> {
-    let table = TABLE.load(Ordering::Relaxed);
-    if table == 0 || !mem::readable(table, 4) {
-        return None;
-    }
-    let view = unsafe { mem::rd32(table) };
-    if view == 0 || !mem::readable(view.wrapping_add(MODE), 4) {
-        return None;
-    }
-    let mode = unsafe { mem::rd32(view + MODE) };
-    let i = VIEWS.iter().position(|v| v.0 == mode)?;
-    Some(VIEWS[(i + 1) % VIEWS.len()].1)
 }

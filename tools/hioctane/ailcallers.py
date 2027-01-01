@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Callers of each AIL_* API wrapper in a DOS/4GW LE exe: python3 ailcallers.py GAME.EXE"""
 import bisect, collections, os, re, struct, sys
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "screamer2"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from le_load import load
 img = load(sys.argv[1]); mem = bytes(img.mem)
 code = [(o["base"], o["base"] + o["vsize"]) for o in img.objects if o["flags"] & 4]

@@ -1,0 +1,618 @@
+//! Settings file (`settings.ini` in the data folder).
+//!
+//! Plain INI so it can be edited by hand; the in-game settings screen will write the same
+//! file. Missing keys take their defaults, unknown keys are reported and ignored. The file
+//! is created with all defaults and comments on first run.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use sr_input::PadSettings;
+
+#[derive(Clone)]
+pub struct Settings {
+    pub window: sr_render::window::WindowMode,
+    /// Windowed client size.
+    pub width: u32,
+    pub height: u32,
+    /// Exclusive fullscreen's display mode (width, height, refresh rate); `None` = the
+    /// desktop's.
+    pub exclusive_resolution: Option<(u32, u32, u32)>,
+    /// Shape of the picture: the window's (`Auto`, Hor+) or a preset with black bars.
+    pub aspect: sr_render::Aspect,
+    /// The 3D scene drawn at this percentage of the screen's resolution (50-200).
+    pub render_scale: u32,
+    pub filter: sr_render::Filter,
+    pub vsync: bool,
+    pub interpolate: bool,
+    pub fps_cap: u32,
+    /// Frame rate counter in a corner of the screen.
+    pub show_fps: bool,
+    /// The races drawn by the Modern Renderer instead of the game itself (`graphics.renderer = modern`, the default;
+    /// `original`: as in 1995).
+    pub native_renderer: bool,
+    pub master_volume: f32,
+    pub music_volume: f32,
+    pub sfx_volume: f32,
+    /// Sound effects mixed at the original driver's rate (11025 Hz) instead of at the full rate.
+    pub original_mixing: bool,
+    /// Race steps per second (15..30; the game has no clock, its speed is its frame rate).
+    pub game_speed: u32,
+    /// How far the Modern Renderer draws, percent of the game's own distance (100..300).
+    pub view_distance: u32,
+    /// The race HUD's outer pieces at the sides of a widescreen view (off: all in the middle).
+    pub hud_spread: bool,
+    pub pad: PadSettings,
+    /// CRT emulation (`[crt]`): the CRT tab's options; `crt.params` holds the chosen
+    /// preset's changed parameters (filled from `crt_params` when used).
+    pub crt: sr_crt::CrtSettings,
+    /// Personal favourites and recently used presets ("category/name"), newest first.
+    pub crt_favorites: Vec<String>,
+    pub crt_recent: Vec<String>,
+    /// Parameters changed from their defaults, per preset (`[crt.params]`).
+    pub crt_params: BTreeMap<String, Vec<(String, f32)>>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            window: sr_render::window::WindowMode::Borderless,
+            width: 1280,
+            height: 960,
+            exclusive_resolution: None,
+            aspect: sr_render::Aspect::Auto,
+            render_scale: 100,
+            filter: sr_render::Filter::Bilinear,
+            vsync: true,
+            interpolate: true,
+            fps_cap: 0,
+            show_fps: false,
+            native_renderer: true,
+            master_volume: 1.0,
+            music_volume: 1.0,
+            sfx_volume: 1.0,
+            original_mixing: true,
+            game_speed: 22,
+            view_distance: 300,
+            hud_spread: true,
+            pad: PadSettings::default(),
+            crt: sr_crt::CrtSettings::default(),
+            crt_favorites: Vec::new(),
+            crt_recent: Vec::new(),
+            crt_params: BTreeMap::new(),
+        }
+    }
+}
+
+fn on_off(b: bool) -> &'static str {
+    if b { "on" } else { "off" }
+}
+
+/// `desktop` (or empty) or `WIDTHxHEIGHT@HZ` (spaces allowed, `Hz` optional).
+fn parse_mode(v: &str) -> Result<Option<(u32, u32, u32)>, ()> {
+    let v = v.trim().to_ascii_lowercase().replace(' ', "");
+    if v.is_empty() || v == "desktop" {
+        return Ok(None);
+    }
+    let v = v.trim_end_matches("hz");
+    let (size, hz) = v.split_once('@').ok_or(())?;
+    let (w, h) = size.split_once('x').ok_or(())?;
+    let n = |s: &str, lo: u32, hi: u32| s.parse::<u32>().ok().filter(|x| (lo..=hi).contains(x)).ok_or(());
+    Ok(Some((n(w, 320, 16384)?, n(h, 200, 16384)?, n(hz, 1, 1000)?)))
+}
+
+/// A list of presets in the settings file: separated by `|` (names have spaces, commas).
+fn preset_list(v: &[String]) -> String {
+    v.join(" | ")
+}
+
+fn parse_preset_list(v: &str) -> Vec<String> {
+    v.split('|').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect()
+}
+
+/// A float written short (1.5, not 1.500000).
+pub fn short(v: f32) -> String {
+    let s = format!("{v:.6}");
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s.is_empty() || s == "-" || s == "-0" { "0".into() } else { s.into() }
+}
+
+/// The settings file's word for a hold key ("f11", "scroll_lock").
+fn hold_key_word(i: usize) -> String {
+    match sr_crt::config::HOLD_KEYS.get(i) {
+        Some((0x29, _)) => "grave".into(),
+        Some((_, n)) => n.to_ascii_lowercase().replace(' ', "_"),
+        None => "off".into(),
+    }
+}
+
+impl Settings {
+    /// The `[crt]` and `[crt.params]` sections (also a CRT profile's contents, with the
+    /// chosen preset's parameters only).
+    pub fn crt_ini(&self, all_params: bool) -> String {
+        use sr_crt::config::{ASPECT_RATIOS, OUTPUT_SCALES, PIXEL_SIZES};
+        let c = &self.crt;
+        let flip = match (c.flip_h, c.flip_v) {
+            (false, false) => "none",
+            (true, false) => "horizontal",
+            (false, true) => "vertical",
+            (true, true) => "both",
+        };
+        let mut params = String::new();
+        for (preset, list) in &self.crt_params {
+            if !all_params && *preset != c.preset {
+                continue;
+            }
+            for (n, v) in list {
+                params.push_str(&format!("{preset}:{n} = {}\n", short(*v)));
+            }
+        }
+        format!(
+            "[crt]\n\
+             ; CRT emulation (a port of ShaderGlass and its RetroArch shader library): on / off\n\
+             active = {}\n\
+             ; the shader preset, category/name as the CRT tab lists it (empty: ShaderGlass's default)\n\
+             shader = {}\n\
+             ; the picture the shader gets: 480 (the game's own 480 lines; default), 240, 360, 600 or 720 lines,\n\
+             ; or the screen's size divided: x1, x2, x2.25, x3, x4, x4.5, x5, x5.4, x6, x7, x7.2, x8, x9, x10, x10.8\n\
+             pixel_size = {}\n\
+             ; aspect ratio correction (the height of an input pixel): 1, 1.2, 0.94, 0.8, 0.86, 0.5, 2.0,\n\
+             ; custom (custom_aspect_ratio) or 0 (stretched over the window)\n\
+             aspect_ratio = {}\n\
+             custom_aspect_ratio = {}\n\
+             ; output scale: free (the largest that fits) or a percentage of the game's picture (25 to 1000)\n\
+             scale = {}\n\
+             ; flip: none, horizontal, vertical or both\n\
+             flip = {flip}\n\
+             ; orientation: horizontal, or vertical (the shader works on the picture turned a quarter)\n\
+             orientation = {}\n\
+             ; held down, this key shows the game without the shader: off, f11, scroll_lock, backspace, grave\n\
+             hold_key = {}\n\
+             ; personal favourites and recently used shaders, separated by |\n\
+             favorites = {}\n\
+             recent = {}\n\
+             \n\
+             [crt.params]\n\
+             ; shader parameters changed from their defaults: shader:parameter = value\n\
+             {params}",
+            on_off(c.active),
+            c.preset,
+            PIXEL_SIZES.get(c.pixel_size).map_or("480", |p| p.2),
+            ASPECT_RATIOS.get(c.aspect).map_or("1", |a| a.2),
+            short(c.custom_aspect),
+            OUTPUT_SCALES.get(c.scale).map_or("free", |o| o.2),
+            if c.vertical { "vertical" } else { "horizontal" },
+            hold_key_word(c.hold_key),
+            preset_list(&self.crt_favorites),
+            preset_list(&self.crt_recent),
+        )
+    }
+
+    /// The CRT settings for the renderer: the chosen preset's parameters filled in.
+    pub fn crt_live(&self) -> sr_crt::CrtSettings {
+        let mut c = self.crt.clone();
+        c.params = self.crt_params.get(&c.preset).cloned().unwrap_or_default();
+        c
+    }
+
+    /// The file contents for these settings, with comments.
+    pub fn to_ini(&self) -> String {
+        let p = &self.pad;
+        let filter = match self.filter {
+            sr_render::Filter::Nearest => "nearest",
+            _ => "bilinear",
+        };
+        let pct = |x: f32| (x * 100.0).round() as i32;
+        format!(
+            "; Hi-Octane Enhanced settings. Edit while the game is not running.\n\
+             \n\
+             [display]\n\
+             ; windowed, borderless (fullscreen on the window's monitor, at its resolution) or exclusive\n\
+             ; (fullscreen in the display mode below); Alt+Enter switches between windowed and fullscreen\n\
+             mode = {}\n\
+             ; window client size (windowed)\n\
+             width = {}\n\
+             height = {}\n\
+             ; exclusive fullscreen: desktop (the desktop's display mode) or a mode the monitor offers,\n\
+             ; WIDTHxHEIGHT@HZ (e.g. 2560x1440@144)\n\
+             exclusive_resolution = {}\n\
+             ; auto: the picture fills the window, wider windows show more of the scene to the sides (no\n\
+             ; stretching); 16:9, 21:9 (2.37:1), 32:9 or 4:3: the picture has that shape, the scene as wide\n\
+             ; as it, with black bars where the window's shape differs\n\
+             aspect = {}\n\
+             \n\
+             [graphics]\n\
+             ; the 3D scene drawn at this percentage of the screen's resolution, 50 to 200 (100 = as is; below:\n\
+             ; faster, softer; above: smoother edges). The HUD, the menus' pictures and text stay sharp\n\
+             render_scale = {}\n\
+             ; texture filtering: nearest (sharp pixels) or bilinear (smooth, default)\n\
+             filter = {filter}\n\
+             vsync = {}\n\
+             ; races at more frames than the game's steps: frames in between are drawn with the camera and\n\
+             ; the craft interpolated (shown one step later)\n\
+             interpolate = {}\n\
+             ; with vsync off: at most this many frames per second (0 = no limit)\n\
+             fps_cap = {}\n\
+             ; how far the Modern Renderer draws the track and what is on it, and where its fog lies, in\n\
+             ; percent of the game's own distance: 100 (as in 1995) to 300 (default)\n\
+             view_distance = {}\n\
+             ; widescreen races: spread = the HUD's outer pieces at the sides of the screen; centred = all in\n\
+             ; the middle, as in 1995\n\
+             hud = {}\n\
+             ; frame rate counter in the bottom-left corner\n\
+             show_fps = {}\n\
+             ; modern: the Modern Renderer draws the races from the game's data (default); original: the game\n\
+             ; draws them as in 1995. Applies from the next race\n\
+             renderer = {}\n\
+             \n\
+             [audio]\n\
+             ; percent, on top of the game's own volume settings\n\
+             master_volume = {}\n\
+             music_volume = {}\n\
+             sfx_volume = {}\n\
+             ; sound effects: original (mixed at 11025 Hz like a 1990s sound driver) or full (44.1 kHz)\n\
+             mixing = {}\n\
+             \n\
+             [gameplay]\n\
+             ; race steps per second, 15 to 30 (the game has no clock: it ran as fast as the PC allowed, so its\n\
+             ; speed is its frame rate; 22 = as it felt in 1995 (default), 30 = a fast PC)\n\
+             game_speed = {}\n\
+             \n\
+             [controller]\n\
+             ; dead zones in percent of travel\n\
+             steer_dead_zone = {}\n\
+             trigger_dead_zone = {}\n\
+             ; steering sensitivity in percent (input multiplier) and response curve (1.0 = linear)\n\
+             steer_sensitivity = {}\n\
+             steer_curve = {}\n\
+             pedal_curve = {}\n\
+             \n\
+             {}",
+            match self.window {
+                sr_render::window::WindowMode::Windowed => "windowed",
+                sr_render::window::WindowMode::Borderless => "borderless",
+                sr_render::window::WindowMode::Exclusive => "exclusive",
+            },
+            self.width,
+            self.height,
+            self.exclusive_resolution.map_or("desktop".to_string(), |(w, h, hz)| format!("{w}x{h}@{hz}")),
+            self.aspect.key(),
+            self.render_scale,
+            on_off(self.vsync),
+            on_off(self.interpolate),
+            self.fps_cap,
+            self.view_distance,
+            if self.hud_spread { "spread" } else { "centred" },
+            on_off(self.show_fps),
+            if self.native_renderer { "modern" } else { "original" },
+            pct(self.master_volume),
+            pct(self.music_volume),
+            pct(self.sfx_volume),
+            if self.original_mixing { "original" } else { "full" },
+            self.game_speed,
+            pct(p.steer_dead_zone),
+            pct(p.trigger_dead_zone),
+            pct(p.steer_sensitivity),
+            p.steer_curve,
+            p.pedal_curve,
+            self.crt_ini(true),
+        )
+    }
+
+    /// Parse a settings file; problems are returned as warnings, never fatal.
+    pub fn parse(text: &str) -> (Settings, Vec<String>) {
+        let mut s = Settings::default();
+        let mut warn = Vec::new();
+        let mut values: BTreeMap<String, String> = BTreeMap::new();
+        let mut section = String::new();
+        for (n, line) in text.lines().enumerate() {
+            let line = line.split(';').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                section = line[1..line.len() - 1].trim().to_ascii_lowercase();
+                continue;
+            }
+            match line.split_once('=') {
+                Some((k, v)) => {
+                    // shader parameter names keep their case (several differ only by it)
+                    let k = if section == "crt.params" { k.trim().to_string() } else { k.trim().to_ascii_lowercase() };
+                    values.insert(format!("{section}.{k}"), v.trim().to_string());
+                }
+                None => warn.push(format!("line {}: expected key = value", n + 1)),
+            }
+        }
+        for (key, v) in &values {
+            let num = |lo: f32, hi: f32| -> Option<f32> { v.parse::<f32>().ok().filter(|x| (lo..=hi).contains(x)) };
+            let flag = || match v.to_ascii_lowercase().as_str() {
+                "on" | "true" | "yes" | "1" => Some(true),
+                "off" | "false" | "no" | "0" => Some(false),
+                _ => None,
+            };
+            let p = &mut s.pad;
+            let ok = match key.as_str() {
+                "display.mode" => match v.to_ascii_lowercase().as_str() {
+                    "windowed" | "window" => Some(sr_render::window::WindowMode::Windowed),
+                    "borderless" | "fullscreen" => Some(sr_render::window::WindowMode::Borderless),
+                    "exclusive" => Some(sr_render::window::WindowMode::Exclusive),
+                    _ => None,
+                }
+                .map(|w| s.window = w)
+                .is_some(),
+                "display.width" => num(320.0, 16384.0).map(|x| s.width = x as u32).is_some(),
+                "display.height" => num(240.0, 16384.0).map(|x| s.height = x as u32).is_some(),
+                // `wide` (earlier versions) is `auto`
+                "display.aspect" => sr_render::Aspect::parse(v).map(|a| s.aspect = a).is_some(),
+                "display.exclusive_resolution" => match parse_mode(v) {
+                    Ok(m) => {
+                        s.exclusive_resolution = m;
+                        true
+                    }
+                    Err(()) => false,
+                },
+                "graphics.render_scale" => {
+                    num(sr_render::display::RENDER_SCALE_MIN as f32, sr_render::display::RENDER_SCALE_MAX as f32).map(|x| s.render_scale = x.round() as u32).is_some()
+                }
+                "graphics.filter" => match v.to_ascii_lowercase().as_str() {
+                    "nearest" => Some(sr_render::Filter::Nearest),
+                    "bilinear" => Some(sr_render::Filter::Bilinear),
+                    _ => None,
+                }
+                .map(|f| s.filter = f)
+                .is_some(),
+                "graphics.vsync" => flag().map(|b| s.vsync = b).is_some(),
+                "graphics.interpolate" => flag().map(|b| s.interpolate = b).is_some(),
+                "graphics.fps_cap" => num(0.0, 1000.0).map(|x| s.fps_cap = x as u32).is_some(),
+                "graphics.view_distance" => num(100.0, 300.0).map(|x| s.view_distance = x as u32).is_some(),
+                "graphics.hud" => match v.to_ascii_lowercase().as_str() {
+                    "spread" => Some(true),
+                    "centred" | "centered" | "original" => Some(false),
+                    _ => None,
+                }
+                .map(|b| s.hud_spread = b)
+                .is_some(),
+                "gameplay.game_speed" => num(15.0, 30.0).map(|x| s.game_speed = x as u32).is_some(),
+                "graphics.show_fps" => flag().map(|b| s.show_fps = b).is_some(),
+                "graphics.renderer" => match v.to_ascii_lowercase().as_str() {
+                    // (earlier versions' words too)
+                    "original" | "glide" => Some(false),
+                    "modern" | "claude" => Some(true),
+                    _ => None,
+                }
+                .map(|b| s.native_renderer = b)
+                .is_some(),
+                "audio.master_volume" => num(0.0, 100.0).map(|x| s.master_volume = x / 100.0).is_some(),
+                "audio.music_volume" => num(0.0, 100.0).map(|x| s.music_volume = x / 100.0).is_some(),
+                "audio.sfx_volume" => num(0.0, 100.0).map(|x| s.sfx_volume = x / 100.0).is_some(),
+                "audio.mixing" => match v.to_ascii_lowercase().as_str() {
+                    "original" => Some(true),
+                    "full" => Some(false),
+                    _ => None,
+                }
+                .map(|o| s.original_mixing = o)
+                .is_some(),
+                "controller.steer_dead_zone" => num(0.0, 90.0).map(|x| p.steer_dead_zone = x / 100.0).is_some(),
+                "controller.trigger_dead_zone" => num(0.0, 90.0).map(|x| p.trigger_dead_zone = x / 100.0).is_some(),
+                "controller.steer_sensitivity" => num(10.0, 400.0).map(|x| p.steer_sensitivity = x / 100.0).is_some(),
+                "controller.steer_curve" => num(0.2, 5.0).map(|x| p.steer_curve = x).is_some(),
+                "controller.pedal_curve" => num(0.2, 5.0).map(|x| p.pedal_curve = x).is_some(),
+                "crt.active" => flag().map(|b| s.crt.active = b).is_some(),
+                "crt.shader" => {
+                    s.crt.preset = v.clone();
+                    true
+                }
+                "crt.pixel_size" => {
+                    let v = v.to_ascii_lowercase();
+                    sr_crt::config::PIXEL_SIZES.iter().position(|p| p.2 == v || p.2 == v.trim_end_matches(" lines")).map(|i| s.crt.pixel_size = i).is_some()
+                }
+                "crt.aspect_ratio" => {
+                    let v = v.to_ascii_lowercase();
+                    let table = sr_crt::config::ASPECT_RATIOS;
+                    table
+                        .iter()
+                        .position(|a| a.2 == v)
+                        .or_else(|| v.parse::<f32>().ok().and_then(|x| table.iter().position(|a| a.0 >= 0.0 && (a.0 - x).abs() < 0.005)))
+                        .map(|i| s.crt.aspect = i)
+                        .is_some()
+                }
+                "crt.custom_aspect_ratio" => num(0.1, 10.0).map(|x| s.crt.custom_aspect = x).is_some(),
+                "crt.scale" => {
+                    let v = v.to_ascii_lowercase();
+                    sr_crt::config::OUTPUT_SCALES.iter().position(|o| o.2 == v.trim_end_matches('%')).map(|i| s.crt.scale = i).is_some()
+                }
+                "crt.flip" => match v.to_ascii_lowercase().as_str() {
+                    "none" | "off" => Some((false, false)),
+                    "horizontal" => Some((true, false)),
+                    "vertical" => Some((false, true)),
+                    "both" => Some((true, true)),
+                    _ => None,
+                }
+                .map(|(h, vv)| (s.crt.flip_h, s.crt.flip_v) = (h, vv))
+                .is_some(),
+                "crt.orientation" => match v.to_ascii_lowercase().as_str() {
+                    "horizontal" => Some(false),
+                    "vertical" => Some(true),
+                    _ => None,
+                }
+                .map(|b| s.crt.vertical = b)
+                .is_some(),
+                "crt.hold_key" => {
+                    let v = v.to_ascii_lowercase().replace(' ', "_");
+                    (0..sr_crt::config::HOLD_KEYS.len()).find(|&i| hold_key_word(i) == v).map(|i| s.crt.hold_key = i).is_some()
+                }
+                "crt.favorites" => {
+                    s.crt_favorites = parse_preset_list(v);
+                    true
+                }
+                "crt.recent" => {
+                    s.crt_recent = parse_preset_list(v);
+                    true
+                }
+                k if k.starts_with("crt.params.") => {
+                    // "category/name:Parameter" (the last colon: names may have one)
+                    let rest = &k["crt.params.".len()..];
+                    match (rest.rsplit_once(':'), v.parse::<f32>()) {
+                        (Some((preset, name)), Ok(x)) if !preset.is_empty() && !name.is_empty() => {
+                            let list = s.crt_params.entry(preset.to_string()).or_default();
+                            list.retain(|(n, _)| n != name);
+                            list.push((name.to_string(), x));
+                            true
+                        }
+                        _ => false,
+                    }
+                }
+                _ => {
+                    warn.push(format!("unknown setting {key}"));
+                    continue;
+                }
+            };
+            if !ok {
+                warn.push(format!("{key}: invalid value '{v}' (default kept)"));
+            }
+        }
+        (s, warn)
+    }
+
+    /// Load `path`, creating it with defaults if missing.
+    pub fn load(path: &Path) -> (Settings, Vec<String>) {
+        match std::fs::read_to_string(path) {
+            Ok(t) => Settings::parse(&t),
+            Err(_) => {
+                let s = Settings::default();
+                let mut warn = Vec::new();
+                if let Some(d) = path.parent() {
+                    let _ = std::fs::create_dir_all(d);
+                }
+                if let Err(e) = std::fs::write(path, s.to_ini()) {
+                    warn.push(format!("cannot create {}: {e}", path.display()));
+                }
+                (s, warn)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_round_trip() {
+        let d = Settings::default();
+        let (s, warn) = Settings::parse(&d.to_ini());
+        assert!(warn.is_empty(), "{warn:?}");
+        assert_eq!(s.to_ini(), d.to_ini());
+    }
+
+    #[test]
+    fn values_and_warnings() {
+        let (s, warn) = Settings::parse("[controller]\nsteer_dead_zone = 15\nfoo = 1\n[audio]\nmusic_volume = 250\n");
+        assert!((s.pad.steer_dead_zone - 0.15).abs() < 1e-6);
+        assert_eq!(s.music_volume, 1.0);
+        assert_eq!(warn.len(), 2, "{warn:?}");
+    }
+
+    #[test]
+    fn display_settings() {
+        use sr_render::Aspect;
+        // defaults: as before the presets (the window's aspect, full resolution, the desktop)
+        let d = Settings::default();
+        assert_eq!((d.aspect, d.render_scale, d.exclusive_resolution), (Aspect::Auto, 100, None));
+        assert!(d.to_ini().contains("\naspect = auto\n") && d.to_ini().contains("\nrender_scale = 100\n") && d.to_ini().contains("\nexclusive_resolution = desktop\n"));
+        // earlier versions' files: `wide` is auto, 4:3 stays 4:3
+        let (s, warn) = Settings::parse("[display]\naspect = wide\nwidth = 1280\nheight = 720\n");
+        assert!(warn.is_empty(), "{warn:?}");
+        assert_eq!((s.aspect, s.width, s.height, s.render_scale), (Aspect::Auto, 1280, 720, 100));
+        assert!(s.to_ini().contains("\naspect = auto\n"));
+        let (s, warn) = Settings::parse("[display]\naspect = 4:3\n");
+        assert!(warn.is_empty() && s.aspect == Aspect::Classic4x3);
+        // every preset, a mode and a render scale round trip
+        for a in Aspect::ALL {
+            let mut s = Settings::default();
+            s.aspect = a;
+            s.render_scale = 75;
+            s.exclusive_resolution = Some((2560, 1440, 144));
+            let (back, warn) = Settings::parse(&s.to_ini());
+            assert!(warn.is_empty(), "{warn:?}");
+            assert_eq!((back.aspect, back.render_scale, back.exclusive_resolution), (a, 75, Some((2560, 1440, 144))));
+            assert_eq!(back.to_ini(), s.to_ini());
+        }
+        assert!(Settings::parse("[display]\nexclusive_resolution = 2560x1440@144\n").0.to_ini().contains("\nexclusive_resolution = 2560x1440@144\n"));
+        let (s, warn) = Settings::parse("[display]\nexclusive_resolution = 1920 x 1080 @ 60 Hz\naspect = 21:9\n[graphics]\nrender_scale = 150\n");
+        assert!(warn.is_empty(), "{warn:?}");
+        assert_eq!((s.exclusive_resolution, s.aspect, s.render_scale), (Some((1920, 1080, 60)), Aspect::Wide21x9, 150));
+        // invalid values: reported, defaults kept
+        let (s, warn) = Settings::parse("[display]\nexclusive_resolution = huge\naspect = 5:4\n[graphics]\nrender_scale = 400\n");
+        assert_eq!(warn.len(), 3, "{warn:?}");
+        assert_eq!((s.exclusive_resolution, s.aspect, s.render_scale), (None, Aspect::Auto, 100));
+    }
+
+    #[test]
+    fn renderer_switch() {
+        assert!(Settings::default().native_renderer, "the Modern Renderer is the default");
+        assert!(Settings::default().to_ini().contains("renderer = modern"));
+        assert!(Settings::parse("[graphics]\nrenderer = claude\n").0.native_renderer, "the name of earlier versions");
+        // the original picture, and the word earlier versions had for it
+        for word in ["original", "glide"] {
+            let (s, warn) = Settings::parse(&format!("[graphics]\nrenderer = {word}\n"));
+            assert!(!s.native_renderer && warn.is_empty() && s.to_ini().contains("\nrenderer = original\n"));
+        }
+        let (s, warn) = Settings::parse("[graphics]\nrenderer = vulkan\n");
+        assert!(s.native_renderer && warn.len() == 1);
+        // the HUD: spread out by default
+        assert!(Settings::default().hud_spread && Settings::default().to_ini().contains("\nhud = spread\n"));
+        let (s, warn) = Settings::parse("[graphics]\nhud = centred\n");
+        assert!(!s.hud_spread && warn.is_empty() && s.to_ini().contains("\nhud = centred\n"));
+        // the draw distance: the longest by default
+        assert_eq!(Settings::default().view_distance, 300);
+        let (s, warn) = Settings::parse("[graphics]\nview_distance = 250\n");
+        assert!(s.view_distance == 250 && warn.is_empty() && s.to_ini().contains("\nview_distance = 250\n"));
+    }
+
+    /// What v0.2.0 wrote for a player: what this version still has is kept.
+    #[test]
+    fn settings_of_the_earlier_releases() {
+        let old = "[game]\npath = \n[display]\nmode = exclusive\naspect = 21:9\nwide_menus = on\n[graphics]\nfilter = nearest\nvsync = off\ninterpolate = on\nfps_cap = 120\nview_distance = 200\nhud = centred\ndepth_buffer = off\nshow_fps = on\nrenderer = glide\ncamera_collision = on\n\
+                   [audio]\nmusic_volume = 40\nmixing = full\n[controls]\ninput = controller\nmenu_buttons = on\nvibration = medium\n[gameplay]\nunlock_all = off\nsimulation_rate = 33\ngame_speed = 26\n[controller]\nsteer = LX\nsteer_dead_zone = 12\nsteer_curve = 1.5\n\
+                   [crt]\nactive = on\nshader = crt/crt-geom\n";
+        let s = Settings::parse(old).0;
+        assert_eq!((s.window, s.aspect, s.filter), (sr_render::window::WindowMode::Exclusive, sr_render::Aspect::Wide21x9, sr_render::Filter::Nearest));
+        assert_eq!((s.vsync, s.fps_cap, s.view_distance, s.hud_spread, s.show_fps, s.native_renderer), (false, 120, 200, false, true, false));
+        assert_eq!((s.music_volume, s.original_mixing, s.game_speed), (0.4, false, 26));
+        assert_eq!((s.pad.steer_dead_zone, s.pad.steer_curve, s.crt.active, s.crt.preset.as_str()), (0.12, 1.5, true, "crt/crt-geom"));
+    }
+
+    #[test]
+    fn crt_settings() {
+        // off by default, the game's 480 lines, F11 to compare
+        let d = Settings::default();
+        assert!(!d.crt.active && d.crt.pixel_size == 0 && d.crt.hold_key == 1);
+        assert!(d.to_ini().contains("\n[crt]\n") && d.to_ini().contains("\nactive = off\n") &&d.to_ini().contains("\nhold_key = f11\n") && d.to_ini().contains("\npixel_size = 480\n"));
+        // every option, lists and parameters (case kept, names with spaces and colons)
+        let text = "[crt]\nactive = on\nshader = handheld/color-mod/PSP-P3(pure-gamma2.2)\npixel_size = x2.25\naspect_ratio = custom\ncustom_aspect_ratio = 1.25\nscale = 150\nflip = both\norientation = vertical\nhold_key = scroll_lock\nfavorites = crt/crt-geom | crt/crt-royale\nrecent = crt/crt-royale\n[crt.params]\ncrt/crt-geom:CRTgamma = 2.2\ncrt/crt-geom:R = 1.5\ncrt/crt-geom:r = 3\na b/c: d:X = -0.5\n";
+        let (s, warn) = Settings::parse(text);
+        assert!(warn.is_empty(), "{warn:?}");
+        let c = &s.crt;
+        assert!(c.active && c.flip_h && c.flip_v && c.vertical);
+        assert_eq!(c.preset, "handheld/color-mod/PSP-P3(pure-gamma2.2)");
+        assert_eq!(sr_crt::config::PIXEL_SIZES[c.pixel_size].2, "x2.25");
+        assert_eq!((c.aspect, c.custom_aspect, c.aspect_ratio()), (sr_crt::config::CUSTOM_ASPECT, 1.25, 1.25));
+        assert_eq!(c.output_scale(), 1.5);
+        assert_eq!(c.hold_scancode(), 0x46);
+        assert_eq!(s.crt_favorites, ["crt/crt-geom", "crt/crt-royale"]);
+        assert_eq!(s.crt_params["crt/crt-geom"], [("CRTgamma".to_string(), 2.2), ("R".to_string(), 1.5), ("r".to_string(), 3.0)]);
+        assert_eq!(s.crt_params["a b/c: d"], [("X".to_string(), -0.5)]);
+        let (back, warn) = Settings::parse(&s.to_ini());
+        assert!(warn.is_empty(), "{warn:?}");
+        assert_eq!(back.to_ini(), s.to_ini());
+        // the renderer gets the chosen preset's parameters; a profile holds only those
+        let mut s = back;
+        s.crt.preset = "crt/crt-geom".into();
+        assert_eq!(s.crt_live().params.len(), 3);
+        assert!(!s.crt_ini(false).contains("a b/c: d:X") && s.crt_ini(true).contains("a b/c: d:X = -0.5"));
+        // a ratio given as a number, invalid values reported
+        let (s, warn) = Settings::parse("[crt]\naspect_ratio = 0.94\nscale = 33\nhold_key = f13\n");
+        assert_eq!((sr_crt::config::ASPECT_RATIOS[s.crt.aspect].2, warn.len()), ("0.94", 2));
+    }
+}

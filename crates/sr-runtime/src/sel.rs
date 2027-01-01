@@ -115,10 +115,6 @@ impl Selectors {
         VBASE[seg as usize].store(base, Relaxed);
     }
 
-    pub fn virt_sel(&self, seg: Seg) -> u16 {
-        VSEL[seg as usize].load(Relaxed) as u16
-    }
-
     pub fn get(&self, sel: u16) -> Option<Descriptor> {
         self.table.get(&(sel | 3)).copied()
     }
@@ -169,10 +165,6 @@ impl Selectors {
             }
             _ => false,
         }
-    }
-
-    pub fn is_emulated(&self, sel: u16) -> bool {
-        (sel | 3) >= FIRST_EMULATED
     }
 
     /// Record a segment register load. Returns `Err` for selectors that do not exist.

@@ -1,4 +1,4 @@
-//! Virtual interrupts: the HMI SOS timer service and hardware IRQs, delivered to the
+//! Virtual interrupts: the game's timer and hardware IRQs, delivered to the
 //! original code asynchronously, as the PC's 8253/8259 did.
 //!
 //! A host thread (the "PIT thread") keeps the PIT base clock. To deliver an interrupt it
@@ -33,7 +33,7 @@ use windows_sys::Win32::System::Threading::{
 /// CONTEXT_i386 | CONTROL | INTEGER | FLOATING_POINT
 const CONTEXT_FLAGS: u32 = 0x0001_000b;
 
-/// One periodic HMI timer event.
+/// One periodic timer event.
 #[derive(Clone, Debug)]
 pub struct TimerEvent {
     pub handle: u32,
@@ -42,10 +42,6 @@ pub struct TimerEvent {
     /// Base ticks between calls and the countdown to the next one.
     pub divisor: u32,
     pub countdown: u32,
-    /// Registered by HMI driver code rather than the game (not run until audio HLE).
-    pub internal: bool,
-    /// The callback ends in `retf` (older HMI SOS takes a far pointer: Screamer).
-    pub far: bool,
     pub calls: u64,
 }
 
@@ -78,15 +74,19 @@ fn shared() -> Arc<Mutex<Shared>> {
     SHARED.get_or_init(Arc::default).clone()
 }
 
-/// Queue a PC scancode for the guest's keyboard interrupt (callable from any thread).
 /// The game is paused (settings overlay open): no timer ticks are issued, so game time
 /// does not jump when it continues.
 pub static PAUSED: AtomicBool = AtomicBool::new(false);
+
+/// The settings or the pause menu are open (set by the application): the game holds itself
+/// (`profile::hioctane::hold`).
+pub static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
 /// Hold interrupt delivery (ticks keep counting and are delivered afterwards): the runtime
 /// is running guest code of its own (an extra drawn frame).
 pub static DEFER: AtomicBool = AtomicBool::new(false);
 
+/// Queue a PC scancode for the guest's keyboard interrupt (callable from any thread).
 pub fn push_scancode(sc: u8) {
     shared().lock().unwrap().scancodes.push_back(sc);
 }
@@ -96,8 +96,8 @@ pub fn take_scancodes() -> Vec<u8> {
     shared().lock().unwrap().scancodes.drain(..).collect()
 }
 
-/// Base rate of the HMI timer: the PIT reload HMI programs for a 100 Hz event.
-pub const HMI_BASE_HZ: f64 = 1_193_182.0 / 11_931.0;
+/// Base rate of the clocks until the profile sets the game's own (`Scheduler::base_hz`).
+pub const BASE_HZ: f64 = 1_193_182.0 / 11_931.0;
 
 impl Scheduler {
     pub fn new(code_lo: u32, code_hi: u32, vif: Arc<AtomicBool>) -> Scheduler {
@@ -112,7 +112,7 @@ impl Scheduler {
             shared: shared(),
             code: (code_lo, code_hi),
             vif,
-            base_hz: HMI_BASE_HZ,
+            base_hz: BASE_HZ,
             delivered: Arc::default(),
             busy_retries: Arc::default(),
             stop: Arc::default(),
@@ -121,16 +121,11 @@ impl Scheduler {
         }
     }
 
-    pub fn register(&self, rate_hz: u32, callback: u32, internal: bool) -> u32 {
-        self.register_call(rate_hz, callback, internal, false)
-    }
-
-    /// `far`: the callback returns with `retf`.
-    pub fn register_call(&self, rate_hz: u32, callback: u32, internal: bool, far: bool) -> u32 {
+    pub fn register(&self, rate_hz: u32, callback: u32) -> u32 {
         let mut s = self.shared.lock().unwrap();
         let handle = (0..16).find(|h| !s.events.iter().any(|e| e.handle == *h)).unwrap_or(15);
         let divisor = ((self.base_hz / rate_hz.max(1) as f64).round() as u32).max(1);
-        s.events.push(TimerEvent { handle, rate_hz, callback, divisor, countdown: divisor, internal, far, calls: 0 });
+        s.events.push(TimerEvent { handle, rate_hz, callback, divisor, countdown: divisor, calls: 0 });
         handle
     }
 
@@ -139,24 +134,6 @@ impl Scheduler {
         let before = s.events.len();
         s.events.retain(|e| e.handle != handle);
         before != s.events.len()
-    }
-
-    pub fn alter_rate(&self, handle: u32, rate_hz: u32) -> bool {
-        let mut s = self.shared.lock().unwrap();
-        let base = self.base_hz;
-        match s.events.iter_mut().find(|e| e.handle == handle) {
-            Some(e) => {
-                e.rate_hz = rate_hz;
-                e.divisor = ((base / rate_hz.max(1) as f64).round() as u32).max(1);
-                e.countdown = e.countdown.min(e.divisor);
-                true
-            }
-            None => false,
-        }
-    }
-
-    pub fn rate_of(&self, handle: u32) -> Option<u32> {
-        self.shared.lock().unwrap().events.iter().find(|e| e.handle == handle).map(|e| e.rate_hz)
     }
 
     pub fn push_scancode(&self, sc: u8) {
@@ -207,7 +184,7 @@ struct Pit {
 impl Pit {
     fn owed(&self) -> (bool, bool) {
         let s = self.shared.lock().unwrap();
-        let timer = s.pending_ticks > 0 && s.events.iter().any(|e| !e.internal);
+        let timer = s.pending_ticks > 0 && !s.events.is_empty();
         let kbd = !s.scancodes.is_empty() && self.irq1.load(Ordering::Relaxed) != 0;
         (timer, kbd)
     }
@@ -297,7 +274,7 @@ impl Pit {
     /// Run every pending tick's due callbacks, in order.
     fn run_ticks(&self, cw: u16) {
         loop {
-            let due: Vec<(u32, u32)> = {
+            let due: Vec<u32> = {
                 let mut s = self.shared.lock().unwrap();
                 if s.pending_ticks == 0 {
                     break;
@@ -308,16 +285,14 @@ impl Pit {
                     e.countdown -= 1;
                     if e.countdown == 0 {
                         e.countdown = e.divisor;
-                        if !e.internal {
-                            e.calls += 1;
-                            due.push((e.callback, if e.far { 2 } else { 0 }));
-                        }
+                        e.calls += 1;
+                        due.push(e.callback);
                     }
                 }
                 due
             };
-            for (cb, mode) in due {
-                unsafe { crate::guest::call_on_stack(cb, self.stack.1, mode, cw as u32) };
+            for cb in due {
+                unsafe { crate::guest::call_on_stack(cb, self.stack.1, 0, cw as u32) };
             }
         }
     }
@@ -339,12 +314,6 @@ impl Pit {
         m.set_vif(false);
         unsafe { crate::guest::call_on_stack(handler, self.stack.1, 1, cw as u32) };
         m.set_vif(true);
-        static OBSERVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *OBSERVE.get_or_init(|| std::env::var_os("SR_OBSERVE_INPUT").is_some()) {
-            let live = unsafe { crate::mem::rd8(m.img.link(0x50330 + (sc as u32 & 0x7f))) };
-            // the game's key table (50330h) entry for this key after its handler ran
-            crate::info!("IRQ1 {sc:#04x} -> {}: key[{:#x}] = {live}", m.where_(handler), sc & 0x7f);
-        }
     }
 }
 
@@ -366,13 +335,21 @@ fn guest_fpu_cw() -> u16 {
     cw
 }
 
+thread_local! {
+    /// Cooperative delivery: the time of the last base tick issued, and the count of ticks then (guest thread).
+    static COOPERATIVE: std::cell::Cell<Option<(Instant, u64)>> = const { std::cell::Cell::new(None) };
+}
+
 impl Scheduler {
+    /// The game stood still for `held`: cooperative delivery goes on as if that time had not passed.
+    pub fn skip_time(&self, held: Duration) {
+        COOPERATIVE.with(|l| l.set(l.get().map(|(anchor, ticks)| (anchor + held, ticks))));
+    }
+
     /// Some screens, including the original pause menu, keep swapping frames without
     /// entering the usual tick wait. Service the clock and keyboard there as well.
     pub fn cooperative_frame(&self) {
-        use std::cell::Cell;
-        thread_local! { static LAST: Cell<Option<(Instant, u64)>> = const { Cell::new(None) }; }
-        LAST.with(|last| {
+        COOPERATIVE.with(|last| {
             let now = Instant::now();
             let ticks = crate::time::virtual_ticks();
             let mut anchor = now;
@@ -421,17 +398,15 @@ impl Scheduler {
                 self.shared.lock().unwrap().scancodes.push_back(sc);
             }
             // timer callbacks due on this tick
-            let due: Vec<(u32, u32)> = {
+            let due: Vec<u32> = {
                 let mut s = self.shared.lock().unwrap();
                 let mut due = Vec::new();
                 for e in s.events.iter_mut() {
                     e.countdown -= 1;
                     if e.countdown == 0 {
                         e.countdown = e.divisor;
-                        if !e.internal {
-                            e.calls += 1;
-                            due.push((e.callback, if e.far { 2 } else { 0 }));
-                        }
+                        e.calls += 1;
+                        due.push(e.callback);
                     }
                 }
                 due
@@ -448,8 +423,8 @@ impl Scheduler {
                 call(handler, 1);
                 m.set_vif(true);
             }
-            for (cb, mode) in due {
-                call(cb, mode);
+            for cb in due {
+                call(cb, 0);
             }
             self.delivered.fetch_add(1, Ordering::Relaxed);
         }

@@ -27,13 +27,6 @@ pub fn call(m: &mut Machine, func: u16, int: u8, s: u32) -> Result<(), String> {
     }
     let ax = eax as u16;
     match int {
-        0x2f if ax == 0x1510 => {
-            // MSCDEX: send device driver request, ES:BX = request header (real mode)
-            let req = (es as u32) * 16 + (ebx & 0xffff);
-            let host = m.lowmem.translate(req).ok_or("MSCDEX request outside DOS memory")?;
-            crate::cdaudio::device_request(m, ecx as u8, host);
-        }
-        0x2f if ax == 0x1501 => crate::cdaudio::drive_device_list(m, (es as u32) * 16 + (ebx & 0xffff)),
         0x2f => {
             crate::warn!("real-mode int 2Fh {ax:04x}h not implemented");
         }

@@ -3,7 +3,7 @@
 // Spaces: model -> frame space (world minus the frame origin, the main camera's position;
 // per-slot 3x4 transforms computed in f64 on the CPU) -> view space (x right, y down,
 // z forward) -> clip space by the game's projection. Depth is reversed and infinite:
-// z_ndc = depth_scale / z (larger = nearer), the same as the Glide path's depth buffer
+// z_ndc = depth_scale / z (larger = nearer)
 // ((1/w) / 256 with w = the game's view depth = z here), so both share one depth buffer.
 
 cbuffer ViewCb : register(b0)
@@ -24,7 +24,6 @@ cbuffer ViewCb : register(b0)
 #define V_BACKING 4
 #define V_DYN_FADES 8
 #define V_LINEAR  16     // Filter::Bilinear (shade-table texels are filtered in the shader)
-#define V_GAME_FILTER 32 // Filter::Game: filtered where the material asks (F_BILINEAR)
 
 // Per draw: a decal's depth pull = material pull * draw.x + draw.y (renderer.rs DRAW_*:
 // (1, 0) normally; (0, 0) a decal over moving objects; (0, p) moving objects' overlays);
@@ -72,7 +71,6 @@ struct Mat
 #define F_STAND    128
 #define F_NOFOG    256
 #define F_LOOKUP   512   // Combine::Lookup: the texel is an index into the shade table layers asuint(env)
-#define F_BILINEAR 1024  // the game asks for bilinear filtering (Filter::Game)
 
 #define STATIC_BIT 0x80000000u
 
@@ -265,7 +263,7 @@ PsIn vs_main(VsIn v)
 
 float fog_from_w(float w)
 {
-    // Glide fog table: entry i is at w = 2^(3 + i/4) / (8 - i%4), i.e. 1 .. 52428
+    // fog table: entry i is at w = 2^(3 + i/4) / (8 - i%4), i.e. 1 .. 52428
     w = clamp(w, 1.0, 52428.0);
     float e = floor(log2(w));
     float mt = w / exp2(e);
@@ -322,7 +320,7 @@ float4 ps_main(PsIn i) : SV_Target
             // whole row lies, the interpolation's rounding took pixels to the row before: they flickered in motion)
             uint row = min((uint)(i.color.r * (255.0 / 4.0) + 0.125), h - 1);
             uint4 tl = asuint(m.env);
-            bool lin = (misc.z & V_LINEAR) != 0 || ((misc.z & V_GAME_FILTER) != 0 && (m.flags & F_BILINEAR) != 0);
+            bool lin = (misc.z & V_LINEAR) != 0;
             float2 tc = i.uv * float2(w, h);
             float4 st;
             if (lin)

@@ -148,6 +148,9 @@ pub fn play(m: &mut Machine, command: &str) -> bool {
             crate::vga::frame();
         }
         crate::stop_point(m);
+        // (the settings: the film stands still)
+        let held = super::hioctane::hold(m);
+        next = next.map(|t| t + held);
         // the frame wait: `delay + 1` ticks from the end of the last one
         let period = Duration::from_secs_f64((delay + 1) as f64 / TICK_HZ);
         let now = Instant::now();

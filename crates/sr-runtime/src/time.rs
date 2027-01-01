@@ -29,21 +29,6 @@ pub fn cooperative_timer() -> bool {
     *ENABLED.get_or_init(|| std::env::var("SR_COOPERATIVE_TIMER").as_deref() == Ok("1")) && !deterministic()
 }
 
-pub fn pace_guest_ticks(ticks: u64) {
-    use std::cell::Cell;
-    use std::time::Duration;
-    thread_local! { static DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) }; }
-    DEADLINE.with(|next| {
-        let now = Instant::now();
-        let base = next.get().filter(|d| now.saturating_duration_since(*d) < Duration::from_millis(100)).unwrap_or(now);
-        let deadline = base + Duration::from_secs_f64(ticks as f64 / crate::events::HMI_BASE_HZ);
-        next.set(Some(deadline));
-        if deadline > now {
-            std::thread::sleep(deadline - now);
-        }
-    });
-}
-
 pub fn virtual_ticks() -> u64 {
     VIRTUAL_TICKS.load(Ordering::Relaxed)
 }
@@ -55,7 +40,7 @@ pub fn add_virtual_tick() {
 /// Monotonic time since the runtime started (virtual in deterministic mode).
 pub fn uptime() -> std::time::Duration {
     if deterministic() {
-        return std::time::Duration::from_secs_f64(virtual_ticks() as f64 / crate::events::HMI_BASE_HZ);
+        return std::time::Duration::from_secs_f64(virtual_ticks() as f64 / crate::events::BASE_HZ);
     }
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed()
@@ -89,11 +74,26 @@ pub struct LocalTime {
     pub centisecond: u8,
 }
 
+/// How long the game has been held (the settings, the pause menu), in hundredths of a second: the time of day it reads
+/// stood still meanwhile (Hi-Octane's countdown waits for it).
+static HELD: AtomicU64 = AtomicU64::new(0);
+
+pub fn add_held(d: std::time::Duration) {
+    HELD.fetch_add((d.as_millis() / 10) as u64, Ordering::Relaxed);
+}
+
+/// The time of day (hours, minutes, seconds, hundredths) `held` hundredths of a second earlier.
+fn earlier(t: [u64; 4], held: u64) -> [u64; 4] {
+    const DAY: u64 = 24 * 3600 * 100;
+    let n = (((t[0] * 60 + t[1]) * 60 + t[2]) * 100 + t[3] + DAY - held % DAY) % DAY;
+    [n / 360_000, n / 6000 % 60, n / 100 % 60, n % 100]
+}
+
 pub fn local_now() -> LocalTime {
     if deterministic() {
         // Friday 31 October 1997, 12:00, plus virtual time and 1 ms per query
         let q = CLOCK_QUERIES.fetch_add(1, Ordering::Relaxed);
-        let ms = 12 * 3_600_000 + (virtual_ticks() as f64 * 1000.0 / crate::events::HMI_BASE_HZ) as u64 + q;
+        let ms = 12 * 3_600_000 + (virtual_ticks() as f64 * 1000.0 / crate::events::BASE_HZ) as u64 + q;
         let (s, cs) = (ms / 1000, (ms % 1000) / 10);
         return LocalTime {
             year: 1997,
@@ -109,15 +109,17 @@ pub fn local_now() -> LocalTime {
     use windows_sys::Win32::System::SystemInformation::GetLocalTime;
     let mut st = unsafe { std::mem::zeroed() };
     unsafe { GetLocalTime(&mut st) };
+    let [hour, minute, second, centisecond] =
+        earlier([st.wHour, st.wMinute, st.wSecond, st.wMilliseconds / 10].map(u64::from), HELD.load(Ordering::Relaxed)).map(|v| v as u8);
     LocalTime {
         year: st.wYear,
         month: st.wMonth as u8,
         day: st.wDay as u8,
         weekday: st.wDayOfWeek as u8,
-        hour: st.wHour as u8,
-        minute: st.wMinute as u8,
-        second: st.wSecond as u8,
-        centisecond: (st.wMilliseconds / 10) as u8,
+        hour,
+        minute,
+        second,
+        centisecond,
     }
 }
 
@@ -136,26 +138,13 @@ mod tests {
         assert_eq!(super::civil_from_unix(0), (1970, 1, 1, 0, 0, 0));
         assert_eq!(super::civil_from_unix(877_000_000), (1997, 10, 16, 11, 6, 40));
     }
-}
 
-/// CPU time stamp counter: a cheap clock for per-call statistics (no system call, no
-/// 64-bit division); convert with `cycles_to_duration`.
-pub fn cycles() -> u64 {
-    // SAFETY: rdtsc is available on every CPU that runs Windows 10.
-    let c = unsafe { core::arch::x86::_rdtsc() };
-    CALIBRATION.get_or_init(|| (std::time::Instant::now(), c));
-    c
-}
-
-static CALIBRATION: std::sync::OnceLock<(std::time::Instant, u64)> = std::sync::OnceLock::new();
-
-/// Time stamp counter cycles as time (the rate is measured since the first `cycles` call).
-pub fn cycles_to_duration(c: u64) -> std::time::Duration {
-    let Some(&(t0, c0)) = CALIBRATION.get() else { return std::time::Duration::ZERO };
-    let secs = t0.elapsed().as_secs_f64();
-    let elapsed = cycles().saturating_sub(c0);
-    if secs < 0.01 || elapsed == 0 {
-        return std::time::Duration::ZERO;
+    #[test]
+    fn the_time_of_day_less_the_time_held() {
+        assert_eq!(super::earlier([12, 34, 56, 78], 0), [12, 34, 56, 78]);
+        assert_eq!(super::earlier([12, 0, 0, 5], 10), [11, 59, 59, 95]);
+        assert_eq!(super::earlier([0, 0, 1, 0], 24 * 360_000 + 200), [23, 59, 59, 0]);
     }
-    std::time::Duration::from_secs_f64(c as f64 * secs / elapsed as f64)
 }
+
+

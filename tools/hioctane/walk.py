@@ -8,7 +8,7 @@ import os
 import re
 import sys
 
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "screamer2"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from le_load import load  # noqa: E402
 
 import capstone  # noqa: E402

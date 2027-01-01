@@ -5,7 +5,6 @@ use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
 
 use crate::Machine;
 use crate::cpu::{Cpu, ZF};
-use crate::vfs::CD_DRIVE;
 
 pub fn int10(m: &mut Machine, c: &mut CONTEXT) -> Result<(), String> {
     match c.ah() {
@@ -115,19 +114,16 @@ pub fn int33(_m: &mut Machine, c: &mut CONTEXT) -> Result<(), String> {
     Ok(())
 }
 
-pub fn int2f(m: &mut Machine, c: &mut CONTEXT) -> Result<(), String> {
+pub fn int2f(_m: &mut Machine, c: &mut CONTEXT) -> Result<(), String> {
     match c.ax() {
         0x1500 => {
-            // MSCDEX installation check: one CD-ROM drive, D: (none without a CD: a game
-            // folder)
-            let drives = m.vfs.disc.is_some() as u16;
-            c.set_bx(drives);
-            c.set_cx(if drives > 0 { CD_DRIVE as u16 } else { 0 });
-            crate::debug!("MSCDEX installation check: {drives} drive(s)");
+            // MSCDEX installation check: no CD-ROM drive
+            c.set_bx(0);
+            c.set_cx(0);
+            crate::debug!("MSCDEX installation check: no drive");
         }
         0x150b => {
-            let is_cd = c.cx() == CD_DRIVE as u16 && m.vfs.disc.is_some();
-            c.set_ax(is_cd as u16);
+            c.set_ax(0);
             c.set_bx(0xadad);
         }
         0x150c => c.set_bx(0x0215),
@@ -136,7 +132,6 @@ pub fn int2f(m: &mut Machine, c: &mut CONTEXT) -> Result<(), String> {
         0x1687 => c.set_ax(0x8001), // no raw DPMI entry needed
         ax => crate::warn!("int 2Fh function {ax:04x}h not implemented ({})", c.dump()),
     }
-    let _ = m;
     Ok(())
 }
 

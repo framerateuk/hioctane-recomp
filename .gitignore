@@ -26,3 +26,6 @@ dist/
 
 # Agent worktrees (Claude Code)
 .claude/worktrees/
+
+# The game as the program installs it
+/HIOCTANE/

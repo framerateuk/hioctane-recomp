@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 
-use sr_disc::DirEntry;
 use windows_sys::Win32::System::Diagnostics::Debug::CONTEXT;
 
 use crate::Machine;
@@ -28,7 +27,6 @@ pub enum OpenFile {
     /// stdin / stdout / stderr / aux / prn
     Device(u8),
     Host { file: File, writable: bool },
-    Cd { entry: DirEntry, pos: u64 },
 }
 
 pub struct Dos {
@@ -92,30 +90,9 @@ fn io_log() -> Option<&'static std::sync::Mutex<std::fs::File>> {
     LOG.get_or_init(|| std::env::var_os("SR_IOLOG").and_then(|p| std::fs::File::create(p).ok()).map(std::sync::Mutex::new)).as_ref()
 }
 
-fn cd_read(m: &Machine, entry: &DirEntry, pos: u64, buf: &mut [u8]) -> usize {
-    let size = entry.size as u64;
-    if pos >= size {
-        return 0;
-    }
-    let len = (buf.len() as u64).min(size - pos) as usize;
-    let first = pos / 2048;
-    let skip = (pos % 2048) as usize;
-    let Some(disc) = m.vfs.disc else { return 0 };
-    match disc.read_data(entry.lba + first as u32, skip + len) {
-        Ok(data) => {
-            buf[..len].copy_from_slice(&data[skip..skip + len]);
-            len
-        }
-        Err(e) => {
-            crate::error!("CD read failed: {e}");
-            0
-        }
-    }
-}
-
 fn fill_dta(dta: u32, e: &ListEntry) {
     unsafe {
-        mem::wr8(dta + 0x15, if e.is_dir { 0x10 } else { 0x00 } | if e.read_only { 0x01 } else { 0 });
+        mem::wr8(dta + 0x15, if e.is_dir { 0x10 } else { 0x00 });
         mem::wr16(dta + 0x16, e.time);
         mem::wr16(dta + 0x18, e.date);
         mem::wr32(dta + 0x1a, e.size);
@@ -271,7 +248,6 @@ pub fn int21(m: &mut Machine, c: &mut CONTEXT) -> Result<(), String> {
                 (None, _) => Err(E_NOFILE),
                 (Some(n), _) if n.is_dir() => Err(E_ACCESS),
                 (Some(Node::HostFile(p)), 0) => File::open(p).map(|f| OpenFile::Host { file: f, writable: false }).map_err(|_| E_ACCESS),
-                (Some(Node::CdFile(e)), 0) => Ok(OpenFile::Cd { entry: e.clone(), pos: 0 }),
                 (Some(_), _) => m
                     .vfs
                     .writable(&abs, true)
@@ -311,14 +287,6 @@ pub fn int21(m: &mut Machine, c: &mut CONTEXT) -> Result<(), String> {
             let mut tmp = vec![0u8; len as usize];
             let n = match m.dos.handles.get_mut(h).and_then(|s| s.as_mut()) {
                 Some((OpenFile::Host { file, .. }, _)) => file.read(&mut tmp).unwrap_or(0),
-                Some((OpenFile::Cd { entry, pos }, _)) => {
-                    let (e, p) = (entry.clone(), *pos);
-                    let n = cd_read(m, &e, p, &mut tmp);
-                    if let Some((OpenFile::Cd { pos, .. }, _)) = m.dos.handles[h].as_mut() {
-                        *pos += n as u64;
-                    }
-                    n
-                }
                 Some((OpenFile::Device(_), _)) => 0,
                 None => {
                     c.fail(E_HANDLE);
@@ -336,7 +304,6 @@ pub fn int21(m: &mut Machine, c: &mut CONTEXT) -> Result<(), String> {
             if let Some(log) = io_log() {
                 use std::io::Write;
                 let (name, pos) = match m.dos.handles.get(h).and_then(|s| s.as_ref()) {
-                    Some((OpenFile::Cd { pos, .. }, path)) => (path.clone(), *pos - n as u64),
                     Some((OpenFile::Host { .. }, path)) => (path.clone(), u64::MAX),
                     _ => (String::new(), 0),
                 };
@@ -398,16 +365,6 @@ pub fn int21(m: &mut Machine, c: &mut CONTEXT) -> Result<(), String> {
                     };
                     file.seek(sf).ok()
                 }
-                Some((OpenFile::Cd { entry, pos }, _)) => {
-                    let base = match whence {
-                        0 => 0,
-                        1 => *pos as i64,
-                        _ => entry.size as i64,
-                    };
-                    let np = (base + off).max(0) as u64;
-                    *pos = np;
-                    Some(np)
-                }
                 Some((OpenFile::Device(_), _)) => Some(0),
                 None => None,
             };
@@ -425,8 +382,7 @@ pub fn int21(m: &mut Machine, c: &mut CONTEXT) -> Result<(), String> {
             match m.vfs.lookup(&abs) {
                 Some(n) => {
                     if c.al() == 0 {
-                        let ro = matches!(n, Node::CdFile(_) | Node::CdDir(_)) && abs.starts_with('D');
-                        c.set_cx(if n.is_dir() { 0x10 } else { 0x20 } | ro as u16);
+                        c.set_cx(if n.is_dir() { 0x10 } else { 0x20 });
                     }
                     c.ok();
                 }
@@ -454,8 +410,7 @@ pub fn int21(m: &mut Machine, c: &mut CONTEXT) -> Result<(), String> {
                 },
                 0x01 => c.ok(),
                 0x08 => {
-                    let drive = if c.bl() == 0 { m.vfs.cur_drive } else { c.bl() - 1 };
-                    c.set_ax((drive != vfs::CD_DRIVE) as u16);
+                    c.set_ax(1); // not removable
                     c.ok();
                 }
                 0x09 => {
@@ -480,7 +435,6 @@ pub fn int21(m: &mut Machine, c: &mut CONTEXT) -> Result<(), String> {
                 Some((OpenFile::Host { file, writable }, n)) => {
                     file.try_clone().ok().map(|f| (OpenFile::Host { file: f, writable: *writable }, n.clone()))
                 }
-                Some((OpenFile::Cd { entry, pos }, n)) => Some((OpenFile::Cd { entry: entry.clone(), pos: *pos }, n.clone())),
                 None => None,
             };
             match dup {

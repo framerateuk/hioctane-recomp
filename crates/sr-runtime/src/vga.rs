@@ -1,5 +1,4 @@
-//! The screen of programs that draw their own pixels (Screamer 2's `STARTL.EXE` / `STARTH.EXE`,
-//! Screamer): VGA mode 13h and VESA 256-colour modes, shown through the palette (DAC ports).
+//! The game's screen (it draws its own pixels): VGA mode 13h and VESA 256-colour modes, shown through the palette (DAC ports).
 //!
 //! Video memory: the launcher reserves linear A0000h-BFFFFh in the game process (beside the DOS
 //! memory at C0000h), and the 64 KB graphics window A0000h-AFFFFh is committed as plain memory. The
@@ -16,6 +15,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::Machine;
+use crate::backend::Part;
 use crate::mem;
 
 /// The graphics window and the reserved region it is in (text memory B8000h stays uncommitted).
@@ -218,7 +218,7 @@ pub fn write_controller_info(host: u32, rm_seg: u16, rm_off: u16) {
     b[0..4].copy_from_slice(b"VESA");
     b[4..6].copy_from_slice(&0x0102u16.to_le_bytes());
     // OEM string and mode list in the reserved area (real-mode far pointers into this block)
-    let oem = b"Retrodeck VGA\0";
+    let oem = b"Hi-Octane VGA\0";
     let oem_at = 0x40u16;
     b[oem_at as usize..oem_at as usize + oem.len()].copy_from_slice(oem);
     let list_at = 0x60u16;
@@ -327,12 +327,11 @@ fn rgb8(c: [u8; 3]) -> [u8; 3] {
     c.map(|v| (v << 2) | (v >> 4))
 }
 
-/// Shows the frames: on the guest thread, at the game's frame point (`frame`), as the Glide layer
-/// shows its frames at the buffer swap. (A presenter thread of its own, copying the picture 70 times a
+/// Shows the frames: on the guest thread, at the game's frame point (`frame`). (A presenter thread of its own, copying the picture 70 times a
 /// second, made Wine's exception dispatch on the guest thread fail now and then under WoW64: the
 /// process ended without a word while the game loaded its sounds, 18 Dec 2026.)
 struct Presenter {
-    backend: Option<Box<dyn crate::glide::Backend>>,
+    backend: Option<Box<dyn crate::backend::Backend>>,
     dump: Option<(std::path::PathBuf, u64)>,
     opened: Option<(u32, u32)>,
     last_dump: std::time::Instant,
@@ -355,7 +354,7 @@ struct Presenter {
     last_report: std::time::Instant,
 }
 
-/// Debug report counters: frames shown from the retrace wait (`profile::s2_soft`), bank switches.
+/// Debug report counters: frames shown from the retrace wait (`profile::hioctane`), bank switches.
 pub static RETRACE_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 static BANK_SWITCHES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -364,7 +363,7 @@ static PRESENTER: Mutex<Option<Presenter>> = Mutex::new(None);
 /// A 3D layer drawn under the picture: called at every shown frame with the open backend, the picture's size
 /// and its pixels (palette indices, which it may change: a frame tag it put there); draws the layer and returns
 /// the index that marks where it shows through, or None (the picture alone).
-pub type Underlay = fn(&mut dyn crate::glide::Backend, (u32, u32), &mut [u8]) -> Option<u8>;
+pub type Underlay = fn(&mut dyn crate::backend::Backend, (u32, u32), &mut [u8]) -> Option<u8>;
 /// Marks the pixels of a picture over the 3D layer (its indices, the layer's index) that follow a widescreen view's
 /// sides: the left half's to the left edge, the right half's to the right; false: none.
 pub type Sides = fn(&[u8], u8, &mut Vec<bool>) -> bool;
@@ -394,6 +393,31 @@ static SHOW_AT: Mutex<Option<std::time::Instant>> = Mutex::new(None);
 /// When the frame being composed is expected on screen (the in-between frames' time; now if none).
 pub fn show_at() -> std::time::Instant {
     SHOW_AT.lock().unwrap().unwrap_or_else(std::time::Instant::now)
+}
+
+/// When the last frame shown was expected on screen, for `frame_again`.
+static LAST_SHOW: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+static STANDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The frame being composed is the last one again (`frame_again`).
+pub fn standing_still() -> bool {
+    STANDING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The game stands still (the settings or the pause menu are open): show the last frame again, the same moment,
+/// composed anew (a changed graphics option shows on it at once). Guest thread only.
+pub fn frame_again() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut guard = PRESENTER.lock().unwrap();
+    let Some(p) = guard.as_mut() else { return };
+    *SHOW_AT.lock().unwrap() = *LAST_SHOW.lock().unwrap();
+    STANDING.store(true, Relaxed);
+    let picture = compose(p, false);
+    STANDING.store(false, Relaxed);
+    *SHOW_AT.lock().unwrap() = None;
+    if let (Some(_), Some(b)) = (picture, p.backend.as_mut()) {
+        b.swap();
+    }
 }
 
 /// The game finished a frame (its frame wait): show the picture. Guest thread only.
@@ -479,11 +503,12 @@ pub fn frame_until(next: Option<std::time::Instant>) {
         }
         let t0 = Instant::now();
         *SHOW_AT.lock().unwrap() = Some(at);
+        *LAST_SHOW.lock().unwrap() = Some(at);
         let Some((w, h, pal)) = compose(p, !shown) else { break };
         let took = t0.elapsed().as_secs_f64();
         p.draw_avg = if p.draw_avg == 0.0 { took } else { p.draw_avg * 0.9 + took * 0.1 };
         let Some(b) = p.backend.as_mut() else { break };
-        b.swap(if next.is_some() { 0 } else { 1 });
+        b.swap();
         last_swap = Instant::now();
         if next.is_some() {
             p.last_display = Some(at);
@@ -560,7 +585,7 @@ fn compose(p: &mut Presenter, first: bool) -> Option<(u32, u32, [[u8; 3]; 256])>
             }
             p.opened = Some((w, h));
         }
-        // a 3D layer under the picture (Screamer stage 4): the palette index that marks "3D here"
+        // a 3D layer under the picture (`profile::hioctane_scene`): the palette index that marks "3D here"
         DIM.store(0, std::sync::atomic::Ordering::Relaxed);
         let key = UNDERLAY.get().and_then(|f| f(b.as_mut(), (w, h), &mut p.pixels));
         let mut lut = [0u16; 256];
@@ -575,17 +600,10 @@ fn compose(p: &mut Presenter, first: bool) -> Option<(u32, u32, [[u8; 3]; 256])>
             Some(k) => p.mask.extend(p.pixels.iter().map(|&i| i != k)),
             None => p.mask.resize(p.px.len(), true),
         }
-        let part = crate::glide::LfbPart { x0: 0, x1: w, y0: 0, y1: h, anchor: 0 };
+        let part = Part { x0: 0, x1: w, y0: 0, y1: h, anchor: 0 };
         // the fade over the 3D layer: black over the whole view (widescreen sides too), under the picture
         let dim = DIM.load(std::sync::atomic::Ordering::Relaxed);
-        let sprites: Vec<crate::glide::Sprite2D> = if key.is_some() && dim > 0 {
-            let (pw, ph) = (128u32, 96u32);
-            let rgba = vec![(dim as u32) << 24; (pw * ph) as usize];
-            let pic = std::sync::Arc::new(crate::glide::Picture { key: 0xd1a0_0000_0000_0000 | dim as u64, w: pw, h: ph, rgba });
-            vec![crate::glide::Sprite2D { pic, dst: [0.0, 0.0, w as f32, h as f32], clip: [0, 0, w as i32, h as i32], anchor: 2 }]
-        } else {
-            Vec::new()
-        };
+        let dim = if key.is_some() { dim } else { 0 };
         // the HUD's pieces that follow the view's sides: a layer of their own
         let spread = crate::view::ext() > 0.5 && key.is_some_and(|k| SIDES.get().is_some_and(|f| f(&p.pixels, k, &mut p.sides)));
         if spread {
@@ -593,10 +611,10 @@ fn compose(p: &mut Presenter, first: bool) -> Option<(u32, u32, [[u8; 3]; 256])>
                 *m &= !s;
             }
         }
-        b.lfb_write((0, 0, w, h), &p.px, &p.mask, &[part], None, &sprites);
+        b.picture((w, h), &p.px, &p.mask, &[part], dim);
         if spread {
-            let halves = [crate::glide::LfbPart { x1: w / 2, anchor: -1, ..part }, crate::glide::LfbPart { x0: w / 2, anchor: 1, ..part }];
-            b.lfb_write((0, 0, w, h), &p.px, &p.sides, &halves, None, &[]);
+            let halves = [Part { x1: w / 2, anchor: -1, ..part }, Part { x0: w / 2, anchor: 1, ..part }];
+            b.picture((w, h), &p.px, &p.sides, &halves, 0);
         }
     }
     Some((w, h, pal))

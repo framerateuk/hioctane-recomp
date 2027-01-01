@@ -1,6 +1,6 @@
 //! Miles AIL 3 (Hi-Octane) replaced at API level: the game's calls into AIL's sample and XMIDI functions go to
 //! the native mixer and to `sr_miles` (AIL's sequencer, the game's own FM driver `SBPRO2.MDI` run in a real-mode
-//! interpreter, Nuked OPL3), as `sos_digi` does for HMI.
+//! interpreter, Nuked OPL3).
 //!
 //! The game finds its drivers as on DOS with no `DIG.INI` / `MDI.INI` (the DOSBox package): it tries the
 //! driver files of its lists in turn. Here only the ones DOSBox's Sound Blaster 16 gave it load: `SB16.DIG`

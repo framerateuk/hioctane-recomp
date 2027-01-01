@@ -2,7 +2,7 @@
 """dis.py EXE ADDR [COUNT] [BACK]: disassemble COUNT instructions from ADDR (hex), starting BACK bytes earlier."""
 import os
 import sys
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "screamer2"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from le_load import load
 import capstone
 img = load(sys.argv[1]); mem = bytes(img.mem)

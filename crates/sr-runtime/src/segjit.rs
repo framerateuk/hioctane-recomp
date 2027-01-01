@@ -45,9 +45,6 @@ pub struct SegJit {
     protected: HashSet<u32>,
     pub translated: u32,
     pub refused: u32,
-    /// While set, every patch written to guest code is also logged here (extra frames
-    /// put guest memory back; these must survive).
-    pub patch_log: Option<Vec<(u32, Vec<u8>)>>,
     pub enabled: bool,
 }
 
@@ -84,7 +81,7 @@ fn i1(code: Code, r: Register) -> Instruction {
 impl SegJit {
     /// Scan the image for instructions that write into its code objects (self-modifying
     /// code); those bytes are never moved.
-    pub fn init(m: &mut Machine, extra_protected: &[(u32, u32)]) {
+    pub fn init(m: &mut Machine) {
         let mut protected = HashSet::new();
         for o in m.img.objects.iter().filter(|o| o.code) {
             let bytes = unsafe { mem::slice(o.addr, o.size) };
@@ -106,11 +103,6 @@ impl SegJit {
                 }
             }
         }
-        for &(a, len) in extra_protected {
-            for b in a..a + len {
-                protected.insert(b);
-            }
-        }
         for h in &m.hooks.list {
             for b in h.addr..h.addr + 5 {
                 protected.insert(b);
@@ -122,12 +114,8 @@ impl SegJit {
     }
 }
 
-/// Bytes of the instruction at `addr` as the original program had them (segment sites
-/// carry an `int3` in their first byte).
-fn original_bytes(m: &Machine, addr: u32) -> [u8; 16] {
-    if let Some(b) = m.seg_sites.get(&addr) {
-        return *b;
-    }
+/// The bytes at `addr`.
+fn bytes_at(addr: u32) -> [u8; 16] {
     let mut b = [0u8; 16];
     b.copy_from_slice(unsafe { mem::slice(addr, 16) });
     b
@@ -284,7 +272,7 @@ fn build(m: &mut Machine, site: u32) -> Option<u32> {
         if m.segjit.redirect.contains_key(&addr) {
             return None;
         }
-        let bytes = original_bytes(m, addr);
+        let bytes = bytes_at(addr);
         let ins = Decoder::with_ip(32, &bytes, addr as u64, DecoderOptions::NONE).decode();
         if ins.is_invalid() {
             return None;
@@ -353,13 +341,9 @@ fn build(m: &mut Machine, site: u32) -> Option<u32> {
             mem::wr8(b, 0xcc);
         }
     }
-    if let Some(log) = m.segjit.patch_log.as_mut() {
-        log.push((site, unsafe { mem::slice(site, end - site) }.to_vec()));
-    }
     let offsets = res.new_instruction_offsets;
     for (k, ins) in window.iter().enumerate() {
         let a = ins.ip() as u32;
-        m.seg_sites.remove(&a);
         if k > 0 {
             m.segjit.redirect.insert(a, stub + offsets[starts[k]]);
         }

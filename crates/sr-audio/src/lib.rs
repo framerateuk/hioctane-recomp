@@ -1,8 +1,8 @@
 //! Audio output and mixing.
 //!
-//! One WASAPI shared-mode stream at 44.1 kHz stereo float (the CD's native rate; Windows'
+//! One WASAPI shared-mode stream at 44.1 kHz stereo float (the game's best rate; Windows'
 //! own sample-rate converter adapts it to the device). The mixer has one music stream (the
-//! game's CD audio) and any number of sound-effect voices, with separate music and SFX
+//! game's FM music) and any number of sound-effect voices, with separate music and SFX
 //! volumes on top of the game's own levels.
 //!
 //! If no audio device is available the mixer still runs at real time (output discarded),
@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const RATE: u32 = 44_100;
-/// The rate the game asks HMI's digital driver to mix at (one quarter of [`RATE`]).
+/// The rate of "original" mixing, a 1990s sound card's (one quarter of [`RATE`]).
 pub const ORIGINAL_RATE: u32 = 11_025;
 const HOLD: u32 = RATE / ORIGINAL_RATE;
 
@@ -59,7 +59,7 @@ struct MixerState {
     scratch: Vec<f32>,
     /// Silence without advancing music or voices (the game is paused).
     paused: bool,
-    /// Sound effects mixed as the 1997 driver did: at 11025 Hz, nearest sample, hard
+    /// Sound effects mixed as a driver of the time did: at 11025 Hz, nearest sample, hard
     /// clipping, each mixed sample held for four output samples (an unfiltered DAC).
     original: bool,
     /// Original mixing: the sample being held and how many output frames it has left.
@@ -218,10 +218,6 @@ impl Audio {
 
     pub fn set_music(&self, s: Option<Box<dyn Stream>>) {
         self.state.lock().unwrap().music = s;
-    }
-
-    pub fn music_playing(&self) -> bool {
-        self.state.lock().unwrap().music.is_some()
     }
 
     pub fn volumes(&self) -> Volumes {

@@ -337,7 +337,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 /// Opt in to per-monitor DPI awareness so the window is sized in real pixels.
-/// The program's icon: icon group 1 in the executable's resources (`apps/screamer/build.rs`).
+/// The program's icon: icon group 1 in the executable's resources (`apps/hioctane/build.rs`).
 pub const PROGRAM_ICON: PCWSTR = PCWSTR(1 as _);
 
 /// The program's icon on window `hwnd`, big (the taskbar, Alt+Tab) and small (the title bar)
@@ -384,7 +384,7 @@ pub fn spawn(title: &str, width: u32, height: u32, mode: WindowMode, keys: KeySi
         .name("window".into())
         .spawn(move || unsafe {
             let inst = GetModuleHandleW(None).unwrap_or_default();
-            let class = w!("ScreamerRallyWindow");
+            let class = w!("HiOctaneEnhancedWindow");
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(wndproc),
                 hInstance: inst.into(),

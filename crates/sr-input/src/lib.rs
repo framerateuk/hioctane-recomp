@@ -1,23 +1,17 @@
 //! Controller input.
 //!
-//! The original game reads an analog joystick on the PC gameport. This crate turns a
-//! modern XInput controller (Xbox and compatible pads, most wheels in XInput mode) into
-//! that joystick: four axes in the game's native range (-1023..1023) and four buttons.
+//! The original game reads a joystick on the PC gameport. This crate turns a modern XInput controller (Xbox and
+//! compatible pads, most wheels in XInput mode) into that joystick: four axes (-1023..1023) and three buttons, and its
+//! other buttons into the game's keys.
 //!
 //! * axis 0: steering, axis 1: accelerate, axis 3: brake (axis 2 unused)
-//! * button 1: gear up, button 2: gear down
+//! * button 1: minigun, button 2: missile, button 3: booster
 //!
-//! Each of those is mapped to a controller source (stick axis, half axis, trigger or
-//! button), with dead zones, sensitivity and a response curve. The game's own dead zone
-//! (10% of travel) can be compensated so the configured dead zone is the only one.
+//! Each of those is mapped to a controller source (stick axis, half axis, trigger or button), with dead zones,
+//! sensitivity and a response curve.
 //!
-//! The controller is polled on its own thread at 500 Hz; connecting and disconnecting is
-//! detected at any time (hot-plug). Menu navigation uses the D-pad and face buttons, sent
-//! to the game as the keys its menus expect.
-//!
-//! The controller's motors are driven from the player's car in races ([`rumble`]).
+//! The controller is polled on its own thread at 500 Hz; connecting and disconnecting is detected at any time (hot-plug).
 
-pub mod rumble;
 pub mod script;
 mod xinput;
 
@@ -27,8 +21,6 @@ use std::time::{Duration, Instant};
 
 /// Game units: full deflection.
 pub const FULL: f32 = 1023.0;
-/// The game ignores axis values below 66h.
-pub const GAME_DEAD_ZONE: f32 = 102.0;
 
 /// A controller input.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -110,11 +102,6 @@ impl Source {
     }
 }
 
-/// Parse a comma-separated list of sources ("RB,Y").
-pub fn parse_sources(s: &str) -> Result<Vec<Source>, String> {
-    s.split(',').filter(|x| !x.trim().is_empty()).map(|x| Source::parse(x).ok_or_else(|| format!("unknown controller input '{}'", x.trim()))).collect()
-}
-
 /// Controller settings (the `[controller]` section of the settings file).
 #[derive(Clone, Debug)]
 pub struct PadSettings {
@@ -122,29 +109,19 @@ pub struct PadSettings {
     pub steer_dead_zone: f32,
     /// Steering sensitivity: input multiplier before the curve (0.1..4).
     pub steer_sensitivity: f32,
-    /// Steering response exponent: 1 = linear (as a 1997 joystick), >1 = finer near center.
+    /// Steering response exponent: 1 = linear, >1 = finer near center.
     pub steer_curve: f32,
     /// Fraction of trigger travel ignored (0..0.9).
     pub trigger_dead_zone: f32,
     /// Throttle / brake response exponent.
     pub pedal_curve: f32,
-    /// Remove the game's own 10% dead zone so only the dead zones above apply.
-    pub compensate_game_dead_zone: bool,
     pub steer: Vec<Source>,
     pub accelerate: Vec<Source>,
     pub brake: Vec<Source>,
-    pub gear_up: Vec<Source>,
-    pub gear_down: Vec<Source>,
-    /// Joystick button 3 (Hi-Octane's booster; Rally has none).
-    pub button3: Vec<Source>,
-    /// Next race camera (sent as CAMERA_KEY).
-    pub camera: Vec<Source>,
-    /// Rear-view mirror on / off (sent as MIRROR_KEY).
-    pub mirror: Vec<Source>,
-    /// Autopilot on / off (sent as AUTOPILOT_KEY).
-    pub autopilot: Vec<Source>,
-    /// Vibration strength (`controls.vibration`).
-    pub vibration: rumble::Level,
+    /// The joystick's buttons: minigun, missile, booster.
+    pub buttons: [Vec<Source>; 3],
+    /// The next view (sent as NEXT_VIEW_KEY).
+    pub next_view: Vec<Source>,
 }
 
 impl Default for PadSettings {
@@ -155,17 +132,13 @@ impl Default for PadSettings {
             steer_curve: 1.0,
             trigger_dead_zone: 0.04,
             pedal_curve: 1.0,
-            compensate_game_dead_zone: true,
             steer: vec![Source::Axis(Stick::LX)],
             accelerate: vec![Source::RightTrigger],
             brake: vec![Source::LeftTrigger],
-            gear_up: vec![Source::Button(0x0200)],
-            gear_down: vec![Source::Button(0x0100)],
-            button3: Vec::new(),
-            camera: vec![Source::Button(0x8000), Source::Button(0x0080)],
-            mirror: vec![Source::Button(0x4000)],
-            autopilot: vec![Source::Button(0x0040)],
-            vibration: rumble::Level::Medium,
+            // X, B, A
+            buttons: [vec![Source::Button(0x4000)], vec![Source::Button(0x2000)], vec![Source::Button(0x1000)]],
+            // Y
+            next_view: vec![Source::Button(0x8000)],
         }
     }
 }
@@ -218,34 +191,6 @@ fn strongest(p: &PadState, list: &[Source], cfg: &PadSettings) -> f32 {
     list.iter().map(|&s| source_value(p, s, cfg)).fold(0.0f32, |a, v| if v.abs() > a.abs() { v } else { a })
 }
 
-/// -1..1 to game units, optionally lifting non-zero input past the game's dead zone.
-fn to_game(x: f32, compensate: bool) -> i32 {
-    if x == 0.0 {
-        return 0;
-    }
-    let m = x.abs().min(1.0);
-    let v = if compensate { GAME_DEAD_ZONE + (FULL - GAME_DEAD_ZONE) * m } else { FULL * m };
-    (v.round() as i32) * x.signum() as i32
-}
-
-/// Keyboard keys merged into the joystick (controller mode), as base scancodes.
-#[derive(Clone, Copy, Debug)]
-pub struct KeyboardKeys {
-    pub accelerate: u8,
-    pub brake: u8,
-    pub left: u8,
-    pub right: u8,
-    pub gear_up: u8,
-    pub gear_down: u8,
-}
-
-impl Default for KeyboardKeys {
-    fn default() -> Self {
-        // the game's defaults (CONFIG\DEFCTRL.CFG)
-        KeyboardKeys { accelerate: 0x48, brake: 0x50, left: 0x4b, right: 0x4d, gear_up: 0x36, gear_down: 0x1d }
-    }
-}
-
 /// Joystick output: axes in game units, button bits.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Joystick {
@@ -253,69 +198,28 @@ pub struct Joystick {
     pub buttons: u32,
 }
 
-/// Map a controller state (and the merged keyboard keys) to the virtual joystick.
-pub fn map(p: &PadState, cfg: &PadSettings, keys: Option<(&KeyboardKeys, &[bool; 128])>) -> Joystick {
+/// Map a controller state to the virtual joystick.
+pub fn map(p: &PadState, cfg: &PadSettings) -> Joystick {
     let mut steer = strongest(p, &cfg.steer, cfg);
     if steer != 0.0 {
         let m = (steer.abs() * cfg.steer_sensitivity).min(1.0).powf(cfg.steer_curve);
         steer = m * steer.signum();
     }
     let pedal = |list: &[Source]| strongest(p, list, cfg).abs().min(1.0).powf(cfg.pedal_curve);
-    let mut accel = pedal(&cfg.accelerate);
-    let mut brake = pedal(&cfg.brake);
-    let mut gear_up = strongest(p, &cfg.gear_up, cfg) >= 0.5;
-    let mut gear_down = strongest(p, &cfg.gear_down, cfg) >= 0.5;
-    if let Some((k, down)) = keys {
-        let d = |sc: u8| down[(sc & 0x7f) as usize];
-        let kb_steer = d(k.right) as i32 - d(k.left) as i32;
-        if kb_steer != 0 {
-            steer = kb_steer as f32;
-        }
-        if d(k.accelerate) {
-            accel = 1.0;
-        }
-        if d(k.brake) {
-            brake = 1.0;
-        }
-        gear_up |= d(k.gear_up);
-        gear_down |= d(k.gear_down);
-    }
-    let c = cfg.compensate_game_dead_zone;
-    let button3 = strongest(p, &cfg.button3, cfg) >= 0.5;
-    Joystick {
-        axes: [to_game(steer, c), to_game(accel, c), 0, to_game(brake, c)],
-        buttons: gear_up as u32 | (gear_down as u32) << 1 | (button3 as u32) << 2,
-    }
+    let units = |x: f32| (FULL * x.clamp(-1.0, 1.0)).round() as i32;
+    let buttons = cfg.buttons.iter().enumerate().fold(0, |b, (i, list)| b | ((strongest(p, list, cfg) >= 0.5) as u32) << i);
+    Joystick { axes: [units(steer), units(pedal(&cfg.accelerate)), 0, units(pedal(&cfg.brake))], buttons }
 }
 
-/// Controller buttons that act as keys (menus, pause), sent as PC scancodes.
-/// (button, make code, extended)
-pub const MENU_KEYS: &[(u16, u8, bool)] = &[
-    (0x0001, 0x48, true),  // D-pad up    -> Up
-    (0x0002, 0x50, true),  // D-pad down  -> Down
-    (0x0004, 0x4b, true),  // D-pad left  -> Left
-    (0x0008, 0x4d, true),  // D-pad right -> Right
-    (0x1000, 0x1c, false), // A           -> Enter
-    (0x2000, 0x01, false), // B           -> Esc
-    (0x0010, 0x01, false), // Start       -> Esc (pause)
-    (0x0020, 0x58, false), // Back / View -> F12 (settings overlay)
-    (0x0100, 0x49, true),  // LB          -> Page Up (overlay sections)
-    (0x0200, 0x51, true),  // RB          -> Page Down
-];
-
-/// Pseudo scancode sent to the key sink when the controller's camera input is pressed
+/// Pseudo scancode sent to the key sink when the controller's next view input is pressed
 /// (no PC key uses it; the application turns it into the game's view keys).
-pub const CAMERA_KEY: u8 = 0x7e;
-/// Pseudo scancode for the controller's mirror input (the application sends M).
-pub const MIRROR_KEY: u8 = 0x7d;
-/// Pseudo scancode for the controller's autopilot input.
-pub const AUTOPILOT_KEY: u8 = 0x7c;
+pub const NEXT_VIEW_KEY: u8 = 0x7e;
 
 pub type JoystickSink = Box<dyn Fn(Joystick, bool) + Send>;
 pub type KeySink = Box<dyn Fn(u8) + Send>;
 pub type LogSink = Box<dyn Fn(&str) + Send>;
 
-/// Shared keyboard state (fed by the window) for the keyboard merge.
+/// Which keys are held (fed by the window and the controller's keys).
 pub struct KeyboardState {
     down: Mutex<[bool; 128]>,
     e0: AtomicU32,
@@ -347,17 +251,10 @@ impl KeyboardState {
 pub struct InputConfig {
     /// Controller mapping and tuning; may be changed while running (settings overlay).
     pub pad: Arc<Mutex<PadSettings>>,
-    /// Merge these keyboard keys into the joystick (controller mode).
-    pub keyboard: Option<KeyboardKeys>,
-    /// Send D-pad / face buttons as menu keys.
-    pub menu_keys: bool,
-    /// A game's own controller keys (Hi-Octane): each source held (>= half way) holds the key, PC make code and
-    /// extended flag. Replaces the menu keys (`MENU_KEYS`) when given.
-    pub game_keys: Option<Vec<(Source, u8, bool)>>,
+    /// The controller's keys: each source held (>= half way) holds the key, PC make code and extended flag.
+    pub keys: Vec<(Source, u8, bool)>,
     /// Scripted controller instead of XInput (tests): see [`script`].
     pub script: Option<script::Script>,
-    /// Vibration allowed (controller mode; a keyboard player's pad stays still).
-    pub rumble: bool,
 }
 
 pub struct Input {
@@ -386,12 +283,9 @@ fn run(cfg: InputConfig, kb: Arc<KeyboardState>, joy: JoystickSink, keys: KeySin
     let start = Instant::now();
     let mut slot: Option<u32> = None;
     let mut last_scan = None::<Instant>;
-    let mut menu_down = [false; 128];
-    let mut camera_down = false;
-    let mut mirror_down = false;
-    let mut autopilot_down = false;
+    let mut key_down = [false; 128];
+    let mut view_down = false;
     let mut last = None;
-    let mut rumble = rumble::Output::new(cfg.rumble);
     loop {
         let now = Instant::now();
         let state = if let Some(sc) = &cfg.script {
@@ -413,51 +307,23 @@ fn run(cfg: InputConfig, kb: Arc<KeyboardState>, joy: JoystickSink, keys: KeySin
             }
             slot.and_then(xinput::get)
         };
-        let connected = state.is_some();
         let p = state.unwrap_or_default();
-        let kbs = kb.snapshot();
         let pad = cfg.pad.lock().unwrap().clone();
-        let mut j = map(&p, &pad, cfg.keyboard.as_ref().map(|k| (k, &kbs)));
-        if !connected && cfg.keyboard.is_some() {
-            // keyboard-only driving through the joystick still works without a controller
-            j = map(&PadState::default(), &pad, cfg.keyboard.as_ref().map(|k| (k, &kbs)));
-        }
-        // the motors (the scripted controller has none: only logged)
-        rumble.update(now, if cfg.script.is_some() { None } else { slot }, pad.vibration);
-        let out = (j, connected || cfg.keyboard.is_some());
+        let out = (map(&p, &pad), state.is_some());
         if last != Some(out) {
             joy(out.0, out.1);
             last = Some(out);
         }
-        let camera = strongest(&p, &pad.camera, &pad) >= 0.5;
-        if camera && !camera_down {
-            keys(CAMERA_KEY);
+        let view = strongest(&p, &pad.next_view, &pad) >= 0.5;
+        if view && !view_down {
+            keys(NEXT_VIEW_KEY);
         }
-        camera_down = camera;
-        let mirror = strongest(&p, &pad.mirror, &pad) >= 0.5;
-        if mirror && !mirror_down {
-            keys(MIRROR_KEY);
-        }
-        mirror_down = mirror;
-        let autopilot = strongest(&p, &pad.autopilot, &pad) >= 0.5;
-        if autopilot && !autopilot_down {
-            keys(AUTOPILOT_KEY);
-        }
-        autopilot_down = autopilot;
-        let menu: Vec<(Source, u8, bool)>;
-        let key_list: &[(Source, u8, bool)] = match &cfg.game_keys {
-            Some(list) => list,
-            None if cfg.menu_keys => {
-                menu = MENU_KEYS.iter().map(|&(b, c, e)| (Source::Button(b), c, e)).collect();
-                &menu
-            }
-            None => &[],
-        };
-        for &(_, code, ext) in key_list {
+        view_down = view;
+        for &(_, code, ext) in &cfg.keys {
             // several sources may share a key: it is down while any of them is
-            let is = key_list.iter().any(|&(src, c, _)| c == code && source_value(&p, src, &pad) >= 0.5);
-            if is != menu_down[code as usize] {
-                menu_down[code as usize] = is;
+            let is = cfg.keys.iter().any(|&(src, c, _)| c == code && source_value(&p, src, &pad) >= 0.5);
+            if is != key_down[code as usize] {
+                key_down[code as usize] = is;
                 let sc = if is { code } else { code | 0x80 };
                 if ext {
                     keys(0xe0);
@@ -490,14 +356,11 @@ mod tests {
     #[test]
     fn steering_mapping() {
         let cfg = PadSettings::default();
-        let at = |lx: i16| map(&PadState { lx, ..Default::default() }, &cfg, None).axes[0];
+        let at = |lx: i16| map(&PadState { lx, ..Default::default() }, &cfg).axes[0];
         assert_eq!(at(0), 0);
         assert_eq!(at(1000), 0); // inside the 8% dead zone
         assert_eq!(at(32767), 1023);
         assert_eq!(at(-32768), -1023);
-        // just past the dead zone: lifted past the game's own dead zone
-        let v = at(2700);
-        assert!(v >= 102 && v < 110, "{v}");
         // monotonic
         let mut prev = -2000;
         for x in (-32767..=32767).step_by(257) {
@@ -505,39 +368,20 @@ mod tests {
             assert!(v >= prev);
             prev = v;
         }
+        // linear without a dead zone
+        let cfg = PadSettings { steer_dead_zone: 0.0, ..Default::default() };
+        assert_eq!(map(&PadState { lx: 16384, ..Default::default() }, &cfg).axes[0], 512);
     }
 
     #[test]
     fn pedals_and_buttons() {
         let cfg = PadSettings::default();
-        let j = map(&PadState { rt: 255, lt: 128, buttons: 0x0200, ..Default::default() }, &cfg, None);
+        let j = map(&PadState { rt: 255, lt: 128, buttons: 0x4000, ..Default::default() }, &cfg);
         assert_eq!(j.axes[1], 1023);
-        assert!(j.axes[3] > 500 && j.axes[3] < 600, "{}", j.axes[3]);
+        assert!(j.axes[3] > 450 && j.axes[3] < 550, "{}", j.axes[3]);
         assert_eq!(j.buttons, 1);
-        // LB shifts down; X (the mirror) and Y (the camera) are not gear buttons
-        let j = map(&PadState { buttons: 0x0100, ..Default::default() }, &cfg, None);
-        assert_eq!(j.buttons, 2);
-        assert_eq!(j.axes, [0; 4]);
-        let j = map(&PadState { buttons: 0x4000 | 0x8000, ..Default::default() }, &cfg, None);
-        assert_eq!(j.buttons, 0);
-    }
-
-    #[test]
-    fn no_compensation_is_linear() {
-        let cfg = PadSettings { compensate_game_dead_zone: false, steer_dead_zone: 0.0, ..Default::default() };
-        let j = map(&PadState { lx: 16384, ..Default::default() }, &cfg, None);
-        assert_eq!(j.axes[0], 512);
-    }
-
-    #[test]
-    fn keyboard_merge() {
-        let cfg = PadSettings::default();
-        let k = KeyboardKeys::default();
-        let mut down = [false; 128];
-        down[0x4b] = true; // left
-        down[0x48] = true; // up
-        let j = map(&PadState { lx: 20000, ..Default::default() }, &cfg, Some((&k, &down)));
-        assert_eq!(j.axes[0], -1023);
-        assert_eq!(j.axes[1], 1023);
+        // B the missile, A the booster; Y (the next view) is no button of the joystick
+        let j = |buttons| map(&PadState { buttons, ..Default::default() }, &cfg);
+        assert_eq!((j(0x2000).buttons, j(0x1000).buttons, j(0x8000).buttons, j(0x8000).axes), (2, 4, 0, [0; 4]));
     }
 }

@@ -1,6 +1,6 @@
 [package]
 name = "sr-audio"
-description = "Audio output (WASAPI) and mixer: CD music and sound effects with separate volumes"
+description = "Audio output (WASAPI) and mixer: music and sound effects with separate volumes"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

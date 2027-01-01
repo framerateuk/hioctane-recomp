@@ -1,4 +1,4 @@
-# Hi-Octane Recomp's icon: new artwork (a hover craft seen from behind, speed lines), no game graphics.
+# Hi-Octane Enhanced's icon: new artwork (a hover craft seen from behind, speed lines), no game graphics.
 import sys
 from PIL import Image, ImageDraw, ImageFilter
 S = 1024
